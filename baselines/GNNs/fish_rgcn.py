@@ -490,6 +490,7 @@ def build_dataset(
         emb_dim = len(next(iter(compartment_embeddings.values())))
         unknown_vec = np.zeros(emb_dim, dtype=np.float32)
         per_node = np.zeros((len(nodes), emb_dim), dtype=np.float32)
+        located, matched = 0, 0
         for nid, name in enumerate(nodes):
             loc = G.nodes[name].get("cellularLocation")
             if isinstance(loc, dict):
@@ -502,12 +503,23 @@ def build_dataset(
                 )
             else:
                 key = None
+            if key is not None:
+                located += 1
             if key in compartment_embeddings:
                 per_node[nid] = compartment_embeddings[key]
+                matched += 1
             else:
                 per_node[nid] = unknown_vec
         compartment_feat_tensor = torch.from_numpy(per_node)
         compartment_feat_dim = emb_dim
+        if located:
+            print(
+                f"[compartment] {matched}/{located} located nodes matched a "
+                f"term in the supplied embedding table "
+                f"({located - matched} fell back to a zero vector — likely "
+                f"compartments not covered by that embedding source, e.g. "
+                f"GO terms added/renamed after it was built)."
+            )
     else:
         # No pre-supplied embeddings: build a vocabulary so the model can
         # use a learned embedding table. Encode each node as a one-hot in

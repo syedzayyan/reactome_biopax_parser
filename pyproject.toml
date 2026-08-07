@@ -11,15 +11,17 @@ dependencies = [
     "requests",
     "pandas",
     "tqdm",
-
-    # Core ML
-    "torch>=2.2",
 ]
 
 [project.optional-dependencies]
-# Graph ML stack (install when needed)
+# Graph ML stack (install when needed). Kept out of the base dependencies so
+# the parsing/download side of the package (reactome_graphs.parser,
+# reactome_graphs.utils, reactome_graphs.browser) stays installable in
+# environments without a working torch build — e.g. Pyodide, where torch
+# isn't available at all.
 gnn = [
-    "torch-geometric>=2.5"
+    "torch>=2.2",
+    "torch-geometric>=2.5",
 ]
 
 [build-system]

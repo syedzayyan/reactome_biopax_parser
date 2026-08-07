@@ -1,9 +1,12 @@
+import re
 import time
 from typing import List
 
 import pandas as pd
 import requests
 from tqdm.auto import tqdm
+
+_HIGHLIGHT_TAG_RE = re.compile(r"</?span[^>]*>")
 
 
 def download_list_of_pathways(save_dir: str = "./"):
@@ -23,6 +26,21 @@ def download_list_of_pathways(save_dir: str = "./"):
         ValueError(res)
 
 
+def fetch_biopax_xml_bytes(id: str) -> bytes:
+    """Fetch a single BioPAX Level 3 file's raw XML bytes by Reactome pathway ID.
+
+    Args:
+        id (str): Reactome pathway ID (e.g., "R-HSA-199420").
+
+    Returns:
+        bytes: The raw BioPAX XML content.
+    """
+    url = f"https://reactome.org/ReactomeRESTfulAPI/RESTfulWS/biopaxExporter/Level3/{id.strip('R-HSA-')}"
+    res = requests.get(url, timeout=60)
+    res.raise_for_status()
+    return res.content
+
+
 def download_single_biopax_file_by_pathway_id(id: str, save_dir: str = "./"):
     """Download a single BioPAX Level 3 file by Reactome pathway ID.
 
@@ -33,13 +51,47 @@ def download_single_biopax_file_by_pathway_id(id: str, save_dir: str = "./"):
         id (str): Reactome pathway ID (e.g., "R-HSA-199420").
         save_dir (str, optional): Directory path to save the BioPAX XML file. Defaults to "./".
     """
-    url = f"https://reactome.org/ReactomeRESTfulAPI/RESTfulWS/biopaxExporter/Level3/{id.strip('R-HSA-')}"
-    res = requests.get(url, stream=True)
-    if res.ok:
-        with open(f"{save_dir}{id}.xml", "wb") as out_file:
-            out_file.write(res.content)
-    else:
-        ValueError(res)
+    with open(f"{save_dir}{id}.xml", "wb") as out_file:
+        out_file.write(fetch_biopax_xml_bytes(id))
+
+
+def search_pathways(query: str, species: str = "Homo sapiens", limit: int = 10) -> List[dict]:
+    """Search Reactome pathways by free-text name via the ContentService search API.
+
+    Covers both a fuzzy "user typed something" search and an "exact pathway
+    name" lookup — for the latter, the exact match is typically the (or one
+    of the) top-ranked entries.
+
+    Args:
+        query (str): Free-text search string (e.g. "apoptosis" or an exact
+            pathway name like "Signal Transduction").
+        species (str, optional): Species filter. Defaults to "Homo sapiens".
+        limit (int, optional): Max number of results to return. Defaults to 10.
+
+    Returns:
+        List[dict]: Best-match-first list of {"id": stId, "name": clean_name,
+            "species": [...]} dicts.
+    """
+    res = requests.get(
+        "https://reactome.org/ContentService/search/query",
+        params={"query": query, "species": species, "cluster": "true", "types": "Pathway"},
+        timeout=30,
+    )
+    res.raise_for_status()
+    payload = res.json()
+
+    entries = []
+    for group in payload.get("results", []):
+        entries.extend(group.get("entries", []))
+
+    return [
+        {
+            "id": e.get("stId") or e.get("id"),
+            "name": _HIGHLIGHT_TAG_RE.sub("", e.get("name", "")),
+            "species": e.get("species", []),
+        }
+        for e in entries[:limit]
+    ]
 
 
 def download_biopax_files_by_org(

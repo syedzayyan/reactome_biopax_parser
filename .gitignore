@@ -22,12 +22,7 @@ modules/
 cache/
 .cache/
 cached_graphs/
-go.obo
-go_node2vec_embeddings.pt
-go_node2vec_matrix.pt
 graph.json
-index.html
-obo2vec.py
 graph_mutant.json
 .Rproj.user
 
@@ -36,3 +31,6 @@ baselines/rem_proj/
 sthn_results/
 paper_source/
 comparison/
+.pytest_cache/
+build/
+dist/
