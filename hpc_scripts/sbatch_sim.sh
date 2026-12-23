@@ -125,34 +125,61 @@ print(sum(not (Path('data/biopax3')/f'{i}.xml').exists() for i in ids))
         echo "no data/cascades/cascades.pkl -- the parse goes first, everything waits on it"
 
         # On a clone with neither corpus nor HPA table, `context` cannot be
-        # satisfied in one chain. The table is a subset keyed on the cascade
-        # genes, so building it needs the parse to have finished, and fetching
-        # it needs the network the submit host has and a compute node may not.
-        # Queueing the rest now would just queue a dataset job that fails hours
-        # later, so submit the parse alone and say what comes next.
-        case " $KINDS " in *" context "*)
-            if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
+        # satisfied in one chain -- see the context check below, which handles
+        # both that case and the ordinary one.
+        :
+    fi
+
+    # The `context` class reads data/hpa/rna_celline_cascade_genes.tsv, a subset
+    # keyed on the cascade genes. This check is deliberately OUTSIDE the
+    # need_corpus branch above: the table can be absent whether or not the
+    # corpus is built, and a run that queues without it fails inside the job,
+    # which is how the first attempt here was lost.
+    case " $KINDS " in *" context "*)
+        if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
+            if [ -f data/cascades/cascades.pkl ]; then
+                # The corpus exists, so the subset can be derived now, and the
+                # submit host has the network a compute node may not.
+                echo "the context class needs the HPA table and it is missing -- fetching it here"
+                scripts/download_data.sh hpa || true
+                # Check rather than trust: the hpa target ends in a Python step
+                # that subsets the full table against the corpus, and it reports
+                # failure with `|| echo`, so the target can exit 0 having written
+                # nothing. Queueing on that would fail in the job instead.
+                if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
+                    cat >&2 <<'EOF'
+
+The HPA table is still not there, so nothing was queued -- the context class
+would fail inside the job. Look at the output above, then either:
+
+  scripts/download_data.sh hpa                                   # retry
+  KINDS="ko gof inhibit agonise" bash hpc_scripts/sbatch_sim.sh   # skip context
+EOF
+                    exit 1
+                fi
+            else
+                # No corpus yet, so the subset cannot be derived at all: it is
+                # keyed on genes the parse has not produced. Parse first.
                 corpus_id=$(submit corpus 0-0)
                 cat <<EOF
 submitted
   corpus       $corpus_id   (1 task, the parse)
 
-The \`context\` class needs data/hpa/rna_celline_cascade_genes.tsv, a subset
-keyed on the cascade genes, so it cannot be built until the parse above has
-finished. Nothing else is queued yet. When that job completes, here:
+Nothing else is queued. The \`context\` class needs
+data/hpa/rna_celline_cascade_genes.tsv, a subset keyed on the cascade genes,
+so it cannot be built until the parse above has finished. When it completes:
 
-  scripts/download_data.sh hpa          # needs the parse; ~1 GB download
-  bash hpc_scripts/sbatch_sim.sh        # queues the rest
+  bash hpc_scripts/sbatch_sim.sh        # fetches the table, queues the rest
 
-Or skip it and go straight through on the other four classes:
+Or skip that class and let the whole chain queue now:
 
   scancel $corpus_id
   KINDS="ko gof inhibit agonise" bash hpc_scripts/sbatch_sim.sh
 EOF
                 exit 0
-            fi ;;
-        esac
-    fi
+            fi
+        fi ;;
+    esac
 
     case "$want" in
         corpus)      submit corpus 0-0 ;;
