@@ -43,6 +43,17 @@
 # dataset and feasibility need only the base dependencies (networkx, numpy,
 # pandas, openpyxl); train needs torch. torch-geometric is NOT needed -- the
 # relational layer in sim/model.py is hand-rolled over index_add_.
+#
+# THE CORPUS -- data/ is not in git, so a fresh clone has none of it and the
+# first task dies with "data/cascades/cascades.pkl not found". Send the two
+# pickles from the machine that built them (28 MB; rebuilding here instead
+# would mean shipping the 2.1 GB data/biopax3 to produce the same 28 MB):
+#
+#   scripts/stage_data.sh user@cluster:/path/to/repo             # 28 MB
+#   scripts/stage_data.sh --context user@cluster:/path/to/repo   # + HPA, 195 MB
+#
+# The HPA table is only needed for the `context` class. Without it, run with
+#   KINDS="ko gof inhibit agonise" bash hpc_scripts/sbatch_sim.sh
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:-$PWD}"
@@ -73,24 +84,79 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
         local stage=$1 array=$2 dep=${3:-}
         local args=(--job-name "sim_$stage" --array "$array" --export ALL)
         [ -n "$dep" ] && args+=(--dependency "afterok:$dep")
+        # The parse is one long serial job, not a sharded one, and wants memory
+        # rather than cores; the defaults at the top of this file are sized for
+        # training instead.
+        [ "$stage" = corpus ] && args+=(--time 08:00:00 --cpus-per-task 2 --mem 96G)
         # Settings go as arguments after the script name, which sbatch forwards
         # verbatim. They must NOT go through --export: SLURM splits that on
         # commas, so a multi-word KINDS arrives as KINDS=ko plus stray names.
         sbatch --parsable "${args[@]}" "$self" "$stage" "$KINDS" "$EPOCHS" "$DATA"
     }
 
+    # The corpus is the one input nothing downstream can do without. If it is
+    # absent, fetch the BioPAX zip here (the submit host has the network) and
+    # let a job do the parse, with everything else chained behind it.
+    need_corpus=0
+    [ -f data/cascades/cascades.pkl ] || need_corpus=1
+
+    if [ "$need_corpus" = 1 ] && [ "$want" = all ]; then
+        if [ ! -f data/biopax3/biopax.zip ]; then
+            echo "no corpus and no data/biopax3/biopax.zip -- fetching it here"
+            scripts/download_data.sh biopax3
+        fi
+        echo "no data/cascades/cascades.pkl -- the parse goes first, everything waits on it"
+
+        # On a clone with neither corpus nor HPA table, `context` cannot be
+        # satisfied in one chain. The table is a subset keyed on the cascade
+        # genes, so building it needs the parse to have finished, and fetching
+        # it needs the network the submit host has and a compute node may not.
+        # Queueing the rest now would just queue a dataset job that fails hours
+        # later, so submit the parse alone and say what comes next.
+        case " $KINDS " in *" context "*)
+            if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
+                corpus_id=$(submit corpus 0-0)
+                cat <<EOF
+submitted
+  corpus       $corpus_id   (1 task, the parse)
+
+The \`context\` class needs data/hpa/rna_celline_cascade_genes.tsv, a subset
+keyed on the cascade genes, so it cannot be built until the parse above has
+finished. Nothing else is queued yet. When that job completes, here:
+
+  scripts/download_data.sh hpa          # needs the parse; ~1 GB download
+  bash hpc_scripts/sbatch_sim.sh        # queues the rest
+
+Or skip it and go straight through on the other four classes:
+
+  scancel $corpus_id
+  KINDS="ko gof inhibit agonise" bash hpc_scripts/sbatch_sim.sh
+EOF
+                exit 0
+            fi ;;
+        esac
+    fi
+
     case "$want" in
+        corpus)      submit corpus 0-0 ;;
         dataset)     submit dataset "0-$((N_SHARDS - 1))" ;;
         feasibility) submit feasibility "0-$((N_SHARDS - 1))" ;;
         train)       submit train "0-$((N_TRAIN - 1))" ;;
         all)
-            data_id=$(submit dataset "0-$((N_SHARDS - 1))")
-            feas_id=$(submit feasibility "0-$((N_SHARDS - 1))")
+            corpus_id=""
+            corpus_line=""
+            if [ "$need_corpus" = 1 ]; then
+                corpus_id=$(submit corpus 0-0)
+                corpus_line="  corpus       $corpus_id   (1 task, the parse)
+"
+            fi
+            data_id=$(submit dataset "0-$((N_SHARDS - 1))" "$corpus_id")
+            feas_id=$(submit feasibility "0-$((N_SHARDS - 1))" "$corpus_id")
             train_id=$(submit train "0-$((N_TRAIN - 1))" "$data_id")
             cat <<EOF
 submitted
-  dataset      $data_id   ($N_SHARDS tasks)
-  feasibility  $feas_id   ($N_SHARDS tasks)
+${corpus_line}  dataset      $data_id   ($N_SHARDS tasks${corpus_id:+, after corpus})
+  feasibility  $feas_id   ($N_SHARDS tasks${corpus_id:+, after corpus})
   train        $train_id   ($N_TRAIN tasks, after dataset)
 
 when they finish:
@@ -98,7 +164,7 @@ when they finish:
   PYTHONPATH=. uv run --no-sync python -m sim.train --summarise results/sim
 EOF
             ;;
-        *) echo "usage: bash $self [all|dataset|feasibility|train]" >&2; exit 2 ;;
+        *) echo "usage: bash $self [all|corpus|dataset|feasibility|train]" >&2; exit 2 ;;
     esac
     exit 0
 fi
@@ -119,6 +185,26 @@ fi
 echo "stage=$STAGE task=$TASK of ${SLURM_ARRAY_TASK_COUNT:-?}"
 
 case "$STAGE" in
+corpus)
+    # Parse BioPAX into data/cascades/. Writes cascades.pkl, cascades_disease.pkl,
+    # reaction_graph.pkl and cascades.csv. Everything else here depends on it.
+    mkdir -p data/cascades
+    rel=$(cat data/biopax3/RELEASE 2>/dev/null || echo "unrecorded")
+    echo "parsing Reactome release $rel from data/biopax3"
+    uv run --no-sync python -m reactome_graphs.cascades data/biopax3 --out data/cascades
+    # The HPA cell-line table is a subset keyed on the cascade genes, so it can
+    # only be built once the parse above exists. Needed by the `context` class.
+    case " $KINDS " in *" context "*)
+        if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
+            echo "KINDS includes context but the HPA table is missing."
+            echo "It needs network, which a compute node may not have. On the submit host:"
+            echo "    scripts/download_data.sh hpa"
+            echo "Or drop context: KINDS=\"ko gof inhibit agonise\""
+            exit 1
+        fi ;;
+    esac
+    ;;
+
 dataset)
     mkdir -p "$DATA"
     # Each task writes one .npz per cascade, named by the pathway's stable id,

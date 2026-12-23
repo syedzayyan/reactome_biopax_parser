@@ -37,7 +37,12 @@ def _load(path: str | Path):
     p = Path(path)
     if not p.exists():
         raise SystemExit(
-            f"{p} not found -- build the corpus first:\n"
+            f"{p} not found. data/ is not in git, so a fresh clone has none of it.\n"
+            f"\n"
+            f"  copy it from a machine that has it (28 MB, the usual case on a cluster):\n"
+            f"    scripts/stage_data.sh user@host:/path/to/repo\n"
+            f"\n"
+            f"  or build it here, which needs data/biopax3 (2.1 GB):\n"
             f"    python -m reactome_graphs.cascades data/biopax3 --out data/cascades")
     with open(p, "rb") as fh:
         return pickle.load(fh)

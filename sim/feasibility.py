@@ -232,6 +232,7 @@ def main(argv: list[str] | None = None) -> dict:
     p.add_argument("--kinds", nargs="+", default=list(sc.KINDS), choices=list(sc.KINDS))
     p.add_argument("--cascades", default=CASCADES)
     p.add_argument("--disease", default=DISEASE)
+    p.add_argument("--hpa", default=HPA)
     p.add_argument("--limit", type=int, default=None, help="first N cascades (smoke test)")
     p.add_argument("--max-per-kind", type=int, default=None, help="subsample each class")
     p.add_argument("--n-lines", type=int, default=None, help="cap HPA cell lines")
@@ -250,7 +251,7 @@ def main(argv: list[str] | None = None) -> dict:
     if a.limit:
         Cs = Cs[: a.limit]
     Cs = [C for i, C in enumerate(Cs) if i % a.n_shards == a.shard]
-    expr = load_expression(n_lines=a.n_lines) if "context" in a.kinds else None
+    expr = load_expression(a.hpa, a.n_lines) if "context" in a.kinds else None
     dis = load_disease(a.disease) if "gof" in a.kinds else {}
 
     rows, t0 = [], time.perf_counter()

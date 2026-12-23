@@ -30,13 +30,22 @@ say() { printf '\n==> %s\n' "$*"; }
 
 
 biopax3() {
-    say "Reactome BioPAX3 (source 1) -- ~330 MB zipped, one .owl per species"
+    # RELEASE is pinned, not "current". Reactome ships a release a quarter and
+    # /download/current/ silently moves with it, so an unpinned re-download
+    # would quietly rebuild the corpus against different biology and shift every
+    # count in paper_files/database.md. Every release stays served at
+    # /download/<n>/, so a pin is free. Raise it deliberately, and re-measure.
+    #   REACTOME_RELEASE=100 scripts/download_data.sh biopax3
+    local rel=${REACTOME_RELEASE:-99}
+    say "Reactome BioPAX3 (source 1) -- release $rel, ~146 MB zipped, one .owl per species"
     mkdir -p data/biopax3
     # reactome_graphs.sources pulls per-pathway exports on demand and falls back
     # to this bulk file, so fetching it up front is what makes a cold parse work
     # offline. It is cached, not unpacked: resolve_source extracts subtrees.
-    get -o data/biopax3/biopax.zip https://reactome.org/download/current/biopax.zip
-    get -o data/ReactomePathways.txt https://reactome.org/download/current/ReactomePathways.txt
+    get -o data/biopax3/biopax.zip "https://reactome.org/download/$rel/biopax.zip"
+    get -o data/ReactomePathways.txt "https://reactome.org/download/$rel/ReactomePathways.txt"
+    echo "$rel" > data/biopax3/RELEASE
+    say "release $rel recorded in data/biopax3/RELEASE"
 }
 
 reaction_info() {
