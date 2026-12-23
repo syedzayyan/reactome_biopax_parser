@@ -28,6 +28,19 @@ UA="reactome-graphs/0.1"
 get() { curl -sSL --fail --retry 3 --retry-delay 2 -A "$UA" "$@"; }
 say() { printf '\n==> %s\n' "$*"; }
 
+# Several sources are subsetted or joined in Python against the parsed corpus,
+# so this script needs the project's dependencies. A bare `python` is whatever
+# happens to be on PATH -- on a cluster login node that is a system interpreter
+# with no networkx, which fails on `import reactome_graphs`. Prefer the project
+# environment; --no-sync so this never tries to build one.
+if [ -d .venv ] && command -v uv >/dev/null 2>&1; then
+    PY=(uv run --no-sync python)
+elif [ -x .venv/bin/python ]; then
+    PY=(.venv/bin/python)
+else
+    PY=(python)
+fi
+
 
 biopax3() {
     # RELEASE is pinned, not "current". Reactome ships a release a quarter and
@@ -49,7 +62,7 @@ biopax3() {
     # fail immediately on the first missing file. fetch_biopax tries Reactome's
     # per-pathway exporter and falls back to extracting the subtree from the
     # species bulk file, downloading that once (~146 MB) if the exporter balks.
-    REACTOME_RELEASE="$rel" PYTHONPATH=. python -c "
+    REACTOME_RELEASE="$rel" PYTHONPATH=. "${PY[@]}" -c "
 from reactome_graphs.cascades import top_level_pathways, DISEASE
 from reactome_graphs.sources import fetch_biopax
 ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
@@ -68,7 +81,7 @@ reaction_info() {
     # Refreshes the existing cache in place; entries missing a key are refetched,
     # so an older cache self-heals rather than needing deletion. ~62 s for 2,537
     # ids over 127 batched POSTs.
-    PYTHONPATH=. python -c "
+    PYTHONPATH=. "${PY[@]}" -c "
 import json, pathlib
 from reactome_graphs.variants import fetch_reaction_info
 p = pathlib.Path('data/reactome_reaction_info.json')
@@ -87,7 +100,7 @@ hpa() {
         https://www.proteinatlas.org/download/tsv/rna_celline.tsv.zip
     # The full table is ~20k genes x 1,206 lines; everything downstream reads
     # the cascade-gene subset, so build it here rather than in each consumer.
-    PYTHONPATH=. python -c "
+    PYTHONPATH=. "${PY[@]}" -c "
 import pickle, pandas as pd
 genes = {d['gene'] for C in pickle.load(open('data/cascades/cascades.pkl','rb'))
          for _, d in C.nodes(data=True) if d.get('gene')}
@@ -112,7 +125,7 @@ gtopdb() {
 chembl() {
     say "ChEMBL (source 5) -- binding activities for the drug prior"
     mkdir -p data/chembl
-    PYTHONPATH=. python -m reactome_graphs.chembl
+    PYTHONPATH=. "${PY[@]}" -m reactome_graphs.chembl
 }
 
 uniprot() {
@@ -162,7 +175,7 @@ badonyi() {
     mkdir -p data/badonyi
     # Walk the OSF storage listing rather than guessing download ids. Do NOT
     # add page[size]: the brackets break the request.
-    PYTHONPATH=. python -c "
+    PYTHONPATH=. "${PY[@]}" -c "
 import json, urllib.request, pathlib
 want = {'journal.pone.0307312.s003.csv.gz', 'journal.pone.0307312.xlsx',
         'Supplementary_Data_1.xlsx', 'gof_test_pred.tsv.gz',
@@ -222,7 +235,7 @@ gpcrdb() {
     # Walk the twelve leaf class slugs: the parent slug 000 returns empty.
     # Each class response carries the full sequence of every species, so it is
     # filtered to human and stripped to the four fields consumers read.
-    PYTHONPATH=. python -c "
+    PYTHONPATH=. "${PY[@]}" -c "
 import json, urllib.request, pathlib
 KEEP = ('accession', 'genes', 'receptor_class', 'family')
 def api(path):
@@ -248,7 +261,7 @@ hebert() {
     say "Tennakoon et al. 2021 (source 15) -- tables 8 and 10 via E-utilities"
     # PMC serves the article and every /table/T*/ page behind a reCAPTCHA to
     # curl; E-utilities serves the full JATS XML with all ten tables intact.
-    PYTHONPATH=. python -m analysis.hebert_gbg_tables
+    PYTHONPATH=. "${PY[@]}" -m analysis.hebert_gbg_tables
 }
 
 depmap() {
@@ -270,7 +283,7 @@ EOF
 depmap_files() {
     say "DepMap files from a saved index"
     [ -f data/depmap/downloads.csv ] || { depmap; return 1; }
-    PYTHONPATH=. python -c "
+    PYTHONPATH=. "${PY[@]}" -c "
 import csv, urllib.request, pathlib
 want = {'CRISPRGeneEffect.csv', 'CRISPRGeneDependency.csv', 'Model.csv'}
 rows = [r for r in csv.DictReader(open('data/depmap/downloads.csv'))
