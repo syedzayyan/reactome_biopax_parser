@@ -27,12 +27,18 @@
 #   bash hpc_scripts/sbatch_sim.sh dataset
 #   sbatch --array=0-0 hpc_scripts/sbatch_sim.sh train
 #
-# PRECONDITION -- the virtual environment must already exist. Every stage runs
-# `uv run --no-sync`, which does NOT create or update it: with no .venv the
-# task runs against a bare interpreter and fails on `import networkx`. Build it
-# once on a login node, where there is network:
+# THE ENVIRONMENT -- you do not have to build it yourself. The submitter runs
+# `uv sync --extra gnn` first if .venv is missing or has no torch, and it runs
+# on the submit host, which is where there is network and where a 2 GB torch
+# download belongs. SKIP_SYNC=1 to leave it alone.
 #
-#   uv sync --extra gnn            # torch, for the train stage
+# It has to happen before the tasks because every stage runs `uv run
+# --no-sync`, which does NOT create or update an environment: with no .venv a
+# task runs against a bare interpreter and fails on `import networkx`.
+# Dropping --no-sync would also work -- concurrent `uv run` is safe, uv locks
+# the environment -- but it would have each task reach for the network from a
+# compute node, and wait on the one unlucky task building torch while the
+# walltime clock runs. Once, up front, is better.
 #
 # dataset and feasibility need only the base dependencies (networkx, numpy,
 # pandas, openpyxl); train needs torch. torch-geometric is NOT needed -- the
@@ -52,6 +58,17 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     want=${1:-all}
     mkdir -p logs
     self="hpc_scripts/sbatch_sim.sh"
+
+    # Build the environment here, on the submit host, before any task needs it.
+    if [ "${SKIP_SYNC:-0}" != "1" ]; then
+        if [ ! -d .venv ]; then
+            echo "no .venv -- building it (uv sync --extra gnn); the tasks run --no-sync and cannot"
+            uv sync --extra gnn
+        elif ! uv run --no-sync python -c "import torch" >/dev/null 2>&1; then
+            echo ".venv has no torch, which the train stage needs -- uv sync --extra gnn"
+            uv sync --extra gnn
+        fi
+    fi
     submit() {                                   # submit <stage> <array> [dep]
         local stage=$1 array=$2 dep=${3:-}
         local args=(--job-name "sim_$stage" --array "$array" --export ALL)
