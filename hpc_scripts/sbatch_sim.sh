@@ -128,6 +128,7 @@ EOF
     CORPUS=data/cascades/cascades.pkl
     DISEASE_PKL=data/cascades/cascades_disease.pkl
     HPA_TSV=data/hpa/rna_celline_cascade_genes.tsv
+    DISEASE_XML=data/biopax3/R-HSA-1643685.xml
 
     needs_class() { case " $KINDS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
@@ -143,8 +144,11 @@ EOF
         n_missing=$(uv run --no-sync python -c "
 from pathlib import Path
 from reactome_graphs.cascades import top_level_pathways, DISEASE
-ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
-       if p['stId'] != DISEASE]
+# Disease is included: the parse excludes it, but reactome_graphs.disease_corpus
+# reads data/biopax3/R-HSA-1643685.xml, and one biopax3 pass fetches them all.
+ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')]
+if DISEASE not in ids:
+    ids.append(DISEASE)
 print(sum(not (Path('data/biopax3')/f'{i}.xml').exists() for i in ids))
 " 2>/dev/null | tail -1)
         case "$n_missing" in
@@ -187,6 +191,16 @@ EOF
         # The corpus exists, so anything derived from it can be built now.
         if [ "$need_disease" = 1 ]; then
             echo "the gof class needs $DISEASE_PKL -- building it here"
+            # It reads the Disease export, which the parse excludes and which an
+            # earlier biopax3 run may predate. Fetching is idempotent: the 28
+            # already cached are skipped and only this one is downloaded.
+            if [ ! -f "$DISEASE_XML" ]; then
+                echo "  $DISEASE_XML is missing -- fetching the exports first"
+                scripts/download_data.sh biopax3 || true
+                require "$DISEASE_XML" "the gof class" \
+                    "scripts/download_data.sh biopax3" \
+                    'KINDS="ko inhibit agonise context"'
+            fi
             echo "  (overlays the Disease pathway; fetches reaction info if not cached)"
             uv run --no-sync python -m reactome_graphs.disease_corpus || true
             require "$DISEASE_PKL" "the gof class" \
@@ -260,13 +274,19 @@ corpus)
     rel=$(cat data/biopax3/RELEASE 2>/dev/null || echo "unrecorded")
     echo "parsing Reactome release $rel from data/biopax3"
     # Fail here rather than 28 pathways in: the parse opens these paths directly
-    # and a compute node may have no network to fetch a missing one.
-    uv run --no-sync python -c "
-import sys
+    # and a compute node may have no network to fetch a missing one. The Disease
+    # export is required too when `gof` is in KINDS, because this stage goes on
+    # to overlay it -- checking it only after the parse would waste the parse.
+    NEED_DISEASE=0
+    case " $KINDS " in *" gof "*) NEED_DISEASE=1 ;; esac
+    NEED_DISEASE=$NEED_DISEASE uv run --no-sync python -c "
+import os, sys
 from pathlib import Path
 from reactome_graphs.cascades import top_level_pathways, DISEASE
 ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
        if p['stId'] != DISEASE]
+if os.environ.get('NEED_DISEASE') == '1':
+    ids.append(DISEASE)
 missing = [i for i in ids if not (Path('data/biopax3')/f'{i}.xml').exists()]
 if missing:
     sys.exit(f'{len(missing)} of {len(ids)} pathway exports missing, e.g. {missing[:3]}.\\n'
