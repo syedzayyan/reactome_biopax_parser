@@ -94,20 +94,52 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
         sbatch --parsable "${args[@]}" "$self" "$stage" "$KINDS" "$EPOCHS" "$DATA"
     }
 
-    # The corpus is the one input nothing downstream can do without. If it is
-    # absent, fetch the BioPAX zip here (the submit host has the network) and
-    # let a job do the parse, with everything else chained behind it.
-    need_corpus=0
-    [ -f data/cascades/cascades.pkl ] || need_corpus=1
+    # require <file> <what needs it> <retry command> <skip command>
+    # Refuse to queue when a derived input still is not there after we tried to
+    # build it. Queueing anyway just moves the same failure into a job, where it
+    # costs the queue wait and is read out of a stack trace instead.
+    require() {
+        [ -f "$1" ] && return 0
+        cat >&2 <<EOF
 
-    if [ "$need_corpus" = 1 ] && [ "$want" = all ]; then
-        # The parse reads data/biopax3/<stId>.xml, one per top-level pathway.
-        # Fetch them here: the submit host has the network, a compute node may
-        # not, and discovering that inside the job wastes the queue wait.
-        # Prints how many of the top-level exports are missing, or nothing at
-        # all if the check itself fails. Anything but a clean "0" means fetch:
-        # fetching when they are already there is cheap and idempotent, while
-        # skipping when they are absent costs a queue wait and a failed job.
+$1 is still not there, so nothing was queued: $2 would fail inside
+the job. Look at the output above, then either:
+
+  $3
+  $4 bash hpc_scripts/sbatch_sim.sh
+EOF
+        exit 1
+    }
+
+    # ---- preconditions -------------------------------------------------
+    # Every input the chosen classes need, checked in one place and in
+    # dependency order. Each of these has already cost a queue wait once by
+    # being checked in the wrong branch or not at all, so they are checked on
+    # EVERY submit, not only when something else happens to be missing.
+    #
+    #   data/biopax3/<stId>.xml              the parse, one per top-level pathway
+    #   data/cascades/cascades.pkl           everything
+    #   data/cascades/cascades_disease.pkl   the `gof` class
+    #   data/hpa/rna_celline_cascade_genes.tsv   the `context` class
+    #
+    # The last two are DERIVED from the first two, so they cannot be built
+    # before the parse has run. All fetching and deriving happens here on the
+    # submit host, which has the network a compute node may not.
+    CORPUS=data/cascades/cascades.pkl
+    DISEASE_PKL=data/cascades/cascades_disease.pkl
+    HPA_TSV=data/hpa/rna_celline_cascade_genes.tsv
+
+    needs_class() { case " $KINDS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+    need_corpus=0;  [ -f "$CORPUS" ]      || need_corpus=1
+    need_disease=0; needs_class gof     && { [ -f "$DISEASE_PKL" ] || need_disease=1; }
+    need_hpa=0;     needs_class context && { [ -f "$HPA_TSV" ]     || need_hpa=1; }
+
+    if [ "$need_corpus" = 1 ]; then
+        # Prints how many top-level exports are missing, or nothing if the check
+        # itself fails. Anything but a clean "0" means fetch: fetching what is
+        # already there is cheap and idempotent, while skipping what is absent
+        # costs a queue wait and a failed job.
         n_missing=$(uv run --no-sync python -c "
 from pathlib import Path
 from reactome_graphs.cascades import top_level_pathways, DISEASE
@@ -122,64 +154,56 @@ print(sum(not (Path('data/biopax3')/f'{i}.xml').exists() for i in ids))
             *) echo "$n_missing top-level pathway exports missing -- fetching them here"
                scripts/download_data.sh biopax3 ;;
         esac
-        echo "no data/cascades/cascades.pkl -- the parse goes first, everything waits on it"
 
-        # On a clone with neither corpus nor HPA table, `context` cannot be
-        # satisfied in one chain -- see the context check below, which handles
-        # both that case and the ordinary one.
-        :
-    fi
-
-    # The `context` class reads data/hpa/rna_celline_cascade_genes.tsv, a subset
-    # keyed on the cascade genes. This check is deliberately OUTSIDE the
-    # need_corpus branch above: the table can be absent whether or not the
-    # corpus is built, and a run that queues without it fails inside the job,
-    # which is how the first attempt here was lost.
-    case " $KINDS " in *" context "*)
-        if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
-            if [ -f data/cascades/cascades.pkl ]; then
-                # The corpus exists, so the subset can be derived now, and the
-                # submit host has the network a compute node may not.
-                echo "the context class needs the HPA table and it is missing -- fetching it here"
-                scripts/download_data.sh hpa || true
-                # Check rather than trust: the hpa target ends in a Python step
-                # that subsets the full table against the corpus, and it reports
-                # failure with `|| echo`, so the target can exit 0 having written
-                # nothing. Queueing on that would fail in the job instead.
-                if [ ! -f data/hpa/rna_celline_cascade_genes.tsv ]; then
-                    cat >&2 <<'EOF'
-
-The HPA table is still not there, so nothing was queued -- the context class
-would fail inside the job. Look at the output above, then either:
-
-  scripts/download_data.sh hpa                                   # retry
-  KINDS="ko gof inhibit agonise" bash hpc_scripts/sbatch_sim.sh   # skip context
-EOF
-                    exit 1
-                fi
-            else
-                # No corpus yet, so the subset cannot be derived at all: it is
-                # keyed on genes the parse has not produced. Parse first.
-                corpus_id=$(submit corpus 0-0)
-                cat <<EOF
+        # The derived inputs cannot be built yet -- they are keyed on genes and
+        # reactions the parse has not produced. Submit the parse alone and say
+        # what comes next, rather than queue work that fails inside the job.
+        if [ "$want" = all ] && { [ "$need_disease" = 1 ] || [ "$need_hpa" = 1 ]; }; then
+            corpus_id=$(submit corpus 0-0)
+            cat <<EOF
 submitted
   corpus       $corpus_id   (1 task, the parse)
 
-Nothing else is queued. The \`context\` class needs
-data/hpa/rna_celline_cascade_genes.tsv, a subset keyed on the cascade genes,
-so it cannot be built until the parse above has finished. When it completes:
+Nothing else is queued yet. These are derived from the parse, so they cannot
+exist until it has finished:
+EOF
+            [ "$need_disease" = 1 ] && echo "  $DISEASE_PKL   (the gof class)"
+            [ "$need_hpa" = 1 ]     && echo "  $HPA_TSV   (the context class)"
+            cat <<EOF
 
-  bash hpc_scripts/sbatch_sim.sh        # fetches the table, queues the rest
+When that job completes, run the same command again -- it will build them and
+queue the rest:
 
-Or skip that class and let the whole chain queue now:
+  bash hpc_scripts/sbatch_sim.sh
+
+Or drop those classes and let the whole chain queue now:
 
   scancel $corpus_id
-  KINDS="ko gof inhibit agonise" bash hpc_scripts/sbatch_sim.sh
+  KINDS="ko inhibit agonise" bash hpc_scripts/sbatch_sim.sh
 EOF
-                exit 0
-            fi
-        fi ;;
-    esac
+            exit 0
+        fi
+    else
+        # The corpus exists, so anything derived from it can be built now.
+        if [ "$need_disease" = 1 ]; then
+            echo "the gof class needs $DISEASE_PKL -- building it here"
+            echo "  (overlays the Disease pathway; fetches reaction info if not cached)"
+            uv run --no-sync python -m reactome_graphs.disease_corpus || true
+            require "$DISEASE_PKL" "the gof class" \
+                "uv run --no-sync python -m reactome_graphs.disease_corpus" \
+                'KINDS="ko inhibit agonise context"'
+        fi
+        if [ "$need_hpa" = 1 ]; then
+            echo "the context class needs $HPA_TSV -- fetching it here"
+            # Check rather than trust the exit code: the hpa target ends in a
+            # Python subset step guarded by `|| echo`, so it can exit 0 having
+            # written nothing.
+            scripts/download_data.sh hpa || true
+            require "$HPA_TSV" "the context class" \
+                "scripts/download_data.sh hpa" \
+                'KINDS="ko gof inhibit agonise"'
+        fi
+    fi
 
     case "$want" in
         corpus)      submit corpus 0-0 ;;

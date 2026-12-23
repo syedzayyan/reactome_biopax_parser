@@ -33,18 +33,35 @@ REACTION_GRAPH = "data/cascades/reaction_graph.pkl"
 HPA = "data/hpa/rna_celline_cascade_genes.tsv"
 
 
-def _load(path: str | Path):
+# What builds each file, for the message below. The disease overlay is a second
+# pass and is NOT produced by the cascades parse, so pointing at that parse for a
+# missing cascades_disease.pkl sends people in a circle; the HPA table is a
+# subset keyed on the parsed genes, so it cannot be built before the parse.
+_BUILDS = {
+    DISEASE: "python -m reactome_graphs.disease_corpus",
+    HPA: "scripts/download_data.sh hpa      # needs the parse first",
+}
+_PARSE = "python -m reactome_graphs.cascades data/biopax3 --out data/cascades"
+
+
+def _exists(path: str | Path) -> Path:
+    """The path, or a SystemExit naming the command that builds that file."""
     p = Path(path)
-    if not p.exists():
-        raise SystemExit(
-            f"{p} not found. data/ is not in git, so a fresh clone has none of it.\n"
-            f"\n"
-            f"  copy it from a machine that has it (28 MB, the usual case on a cluster):\n"
-            f"    scripts/stage_data.sh user@host:/path/to/repo\n"
-            f"\n"
-            f"  or build it here, which needs data/biopax3 (2.1 GB):\n"
-            f"    python -m reactome_graphs.cascades data/biopax3 --out data/cascades")
-    with open(p, "rb") as fh:
+    if p.exists():
+        return p
+    build = next((c for f, c in _BUILDS.items() if Path(f).name == p.name), _PARSE)
+    raise SystemExit(
+        f"{p} not found. data/ is not in git, so a fresh clone has none of it.\n"
+        f"\n"
+        f"  copy it from a machine that has it:\n"
+        f"    scripts/stage_data.sh user@host:/path/to/repo\n"
+        f"\n"
+        f"  or build it here:\n"
+        f"    {build}")
+
+
+def _load(path: str | Path):
+    with open(_exists(path), "rb") as fh:
         return pickle.load(fh)
 
 
@@ -68,6 +85,10 @@ def load_expression(path: str = HPA, n_lines: int | None = None):
     """
     from .context import hpa_table
 
+    # Go through the same missing-file message as the pickles. Without this the
+    # table is opened straight by pandas, and an absent one surfaces as a bare
+    # FileNotFoundError from inside read_csv with no indication of what builds it.
+    _exists(path)
     expr = hpa_table(path)
     if n_lines is not None and len(expr.contexts) > n_lines:
         keep = set(sorted(expr.contexts)[:n_lines])
