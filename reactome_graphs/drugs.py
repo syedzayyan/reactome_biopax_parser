@@ -31,6 +31,7 @@ none.
 
 from __future__ import annotations
 
+from pathlib import Path
 import collections
 
 import networkx as nx
@@ -54,6 +55,15 @@ def load_activators(C: nx.MultiDiGraph, gtopdb: str = "data/gtopdb", min_affinit
 def _load(C: nx.MultiDiGraph, action: str, gtopdb: str = "data/gtopdb",
           min_affinity: float = 6.0) -> list[dict]:
     genes = {d["gene"] for _, d in C.nodes(data=True) if d.get("gene") and not d.get("disease")}
+    # Say what fetches this. Left to pandas it is a bare FileNotFoundError from
+    # inside read_csv, which names the path but not the command that supplies it.
+    for name in ("interactions.csv", "ligands.csv"):
+        if not Path(f"{gtopdb}/{name}").exists():
+            raise SystemExit(
+                f"{gtopdb}/{name} not found. The inhibit and agonise classes read\n"
+                f"Guide to Pharmacology; data/ is not in git, so a fresh clone has none.\n"
+                f"\n"
+                f"  scripts/download_data.sh gtopdb")
     df = pd.read_csv(f"{gtopdb}/interactions.csv", skiprows=1, low_memory=False)
     df = df[(df["Target Species"] == "Human") & df["Target Gene Symbol"].isin(genes)]
     if action == "inhibit":

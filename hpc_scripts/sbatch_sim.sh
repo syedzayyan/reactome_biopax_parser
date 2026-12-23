@@ -112,111 +112,137 @@ EOF
     }
 
     # ---- preconditions -------------------------------------------------
-    # Every input the chosen classes need, checked in one place and in
-    # dependency order. Each of these has already cost a queue wait once by
-    # being checked in the wrong branch or not at all, so they are checked on
-    # EVERY submit, not only when something else happens to be missing.
+    # EVERY data file the chosen classes need, in dependency order. This table
+    # is the whole list: it was assembled by tracing what each scenario class
+    # actually opens, after four submits each died on a different missing file
+    # that was checked in the wrong place or not at all.
     #
-    #   data/biopax3/<stId>.xml              the parse, one per top-level pathway
-    #   data/cascades/cascades.pkl           everything
-    #   data/cascades/cascades_disease.pkl   the `gof` class
-    #   data/hpa/rna_celline_cascade_genes.tsv   the `context` class
+    #   file | classes needing it | how to get it | needs the corpus first
     #
-    # The last two are DERIVED from the first two, so they cannot be built
-    # before the parse has run. All fetching and deriving happens here on the
-    # submit host, which has the network a compute node may not.
+    # "needs the corpus first" marks a file DERIVED from the parse -- keyed on
+    # genes or reactions that do not exist until cascades.pkl does. Those cannot
+    # be built on a bare clone, so the parse is submitted alone and the rest
+    # waits for a second run of this script.
+    #
+    # Not listed, deliberately: data/chembl/activities.csv is read by
+    # rl/link_prior.py, not by any sim stage, and data/top_level_pathways.json
+    # and data/reactome_reaction_info.json are caches their callers refetch.
+    REQUIREMENTS="\
+data/gtopdb/interactions.csv|inhibit agonise|scripts/download_data.sh gtopdb|no
+data/gtopdb/ligands.csv|inhibit agonise|scripts/download_data.sh gtopdb|no
+data/biopax3/R-HSA-1643685.xml|gof|scripts/download_data.sh biopax3|no
+data/cascades/cascades_disease.pkl|gof|uv run --no-sync python -m reactome_graphs.disease_corpus|yes
+data/hpa/rna_celline_cascade_genes.tsv|context|scripts/download_data.sh hpa|yes"
+
+    needs_class() {           # is any of $1 (space separated) in KINDS?
+        local c
+        for c in $1; do
+            case " $KINDS " in *" $c "*) return 0 ;; esac
+        done
+        return 1
+    }
+    skip_hint() {             # KINDS without the classes in $1
+        local keep="" k drop=" $1 "
+        for k in $KINDS; do
+            case "$drop" in *" $k "*) ;; *) keep="$keep $k" ;; esac
+        done
+        echo "KINDS=\"${keep# }\""
+    }
+
     CORPUS=data/cascades/cascades.pkl
-    DISEASE_PKL=data/cascades/cascades_disease.pkl
-    HPA_TSV=data/hpa/rna_celline_cascade_genes.tsv
-    DISEASE_XML=data/biopax3/R-HSA-1643685.xml
+    need_corpus=0; [ -f "$CORPUS" ] || need_corpus=1
 
-    needs_class() { case " $KINDS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
-
-    need_corpus=0;  [ -f "$CORPUS" ]      || need_corpus=1
-    need_disease=0; needs_class gof     && { [ -f "$DISEASE_PKL" ] || need_disease=1; }
-    need_hpa=0;     needs_class context && { [ -f "$HPA_TSV" ]     || need_hpa=1; }
+    # What is missing, and what cannot even be attempted yet.
+    missing_now=""      # buildable here
+    missing_later=""    # derived; needs the parse first
+    while IFS='|' read -r file classes how derived; do
+        [ -n "$file" ] || continue
+        needs_class "$classes" || continue
+        [ -f "$file" ] && continue
+        if [ "$derived" = yes ] && [ "$need_corpus" = 1 ]; then
+            missing_later="$missing_later$file|$classes|$how
+"
+        else
+            missing_now="$missing_now$file|$classes|$how
+"
+        fi
+    done <<EOF
+$REQUIREMENTS
+EOF
 
     if [ "$need_corpus" = 1 ]; then
-        # Prints how many top-level exports are missing, or nothing if the check
+        # Prints how many pathway exports are missing, or nothing if the check
         # itself fails. Anything but a clean "0" means fetch: fetching what is
-        # already there is cheap and idempotent, while skipping what is absent
-        # costs a queue wait and a failed job.
+        # already there is free (fetch_biopax skips cached files), while skipping
+        # what is absent costs a queue wait and a failed job.
         n_missing=$(uv run --no-sync python -c "
 from pathlib import Path
 from reactome_graphs.cascades import top_level_pathways, DISEASE
-# Disease is included: the parse excludes it, but reactome_graphs.disease_corpus
-# reads data/biopax3/R-HSA-1643685.xml, and one biopax3 pass fetches them all.
 ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')]
 if DISEASE not in ids:
     ids.append(DISEASE)
 print(sum(not (Path('data/biopax3')/f'{i}.xml').exists() for i in ids))
 " 2>/dev/null | tail -1)
         case "$n_missing" in
-            0) echo "all top-level pathway exports already present" ;;
+            0) echo "all pathway exports already present" ;;
             ''|*[!0-9]*) echo "cannot tell which exports are present -- fetching to be sure"
                          scripts/download_data.sh biopax3 ;;
-            *) echo "$n_missing top-level pathway exports missing -- fetching them here"
+            *) echo "$n_missing pathway exports missing -- fetching them here"
                scripts/download_data.sh biopax3 ;;
         esac
+    fi
 
-        # The derived inputs cannot be built yet -- they are keyed on genes and
-        # reactions the parse has not produced. Submit the parse alone and say
-        # what comes next, rather than queue work that fails inside the job.
-        if [ "$want" = all ] && { [ "$need_disease" = 1 ] || [ "$need_hpa" = 1 ]; }; then
-            corpus_id=$(submit corpus 0-0)
-            cat <<EOF
+    # Everything that can be got now, got now: the submit host has the network a
+    # compute node may not, and a job that waits in a queue to discover a missing
+    # file has wasted the wait.
+    if [ -n "$missing_now" ]; then
+        printf '%s' "$missing_now" | while IFS='|' read -r file classes how; do
+            [ -n "$file" ] && echo "missing $file (needed by: $classes)"
+        done
+        printf '%s' "$missing_now" | {
+            while IFS='|' read -r file classes how; do
+                [ -n "$file" ] || continue
+                [ -f "$file" ] && continue      # an earlier command may have got it
+                echo "==> $how"
+                eval "$how" || true
+                if [ ! -f "$file" ]; then
+                    cat >&2 <<EOF
+
+$file is still not there, so nothing was queued: the $classes
+class would fail inside the job. Look at the output above, then either:
+
+  $how
+  $(skip_hint "$classes") bash hpc_scripts/sbatch_sim.sh
+EOF
+                    exit 1
+                fi
+            done
+        } || exit 1
+    fi
+
+    # Derived files on a bare clone: the parse has to run before they exist.
+    if [ "$need_corpus" = 1 ] && [ "$want" = all ]; then
+        corpus_id=$(submit corpus 0-0)
+        cat <<EOF
 submitted
   corpus       $corpus_id   (1 task, the parse)
-
-Nothing else is queued yet. These are derived from the parse, so they cannot
-exist until it has finished:
 EOF
-            [ "$need_disease" = 1 ] && echo "  $DISEASE_PKL   (the gof class)"
-            [ "$need_hpa" = 1 ]     && echo "  $HPA_TSV   (the context class)"
+        if [ -n "$missing_later" ]; then
+            echo
+            echo "Nothing else is queued yet. These are derived from the parse, so"
+            echo "they cannot exist until it has finished:"
+            printf '%s' "$missing_later" | while IFS='|' read -r file classes how; do
+                [ -n "$file" ] && printf '  %-42s (%s)\n' "$file" "$classes"
+            done
             cat <<EOF
 
 When that job completes, run the same command again -- it will build them and
 queue the rest:
 
   bash hpc_scripts/sbatch_sim.sh
-
-Or drop those classes and let the whole chain queue now:
-
-  scancel $corpus_id
-  KINDS="ko inhibit agonise" bash hpc_scripts/sbatch_sim.sh
 EOF
-            exit 0
         fi
-    else
-        # The corpus exists, so anything derived from it can be built now.
-        if [ "$need_disease" = 1 ]; then
-            echo "the gof class needs $DISEASE_PKL -- building it here"
-            # It reads the Disease export, which the parse excludes and which an
-            # earlier biopax3 run may predate. Fetching is idempotent: the 28
-            # already cached are skipped and only this one is downloaded.
-            if [ ! -f "$DISEASE_XML" ]; then
-                echo "  $DISEASE_XML is missing -- fetching the exports first"
-                scripts/download_data.sh biopax3 || true
-                require "$DISEASE_XML" "the gof class" \
-                    "scripts/download_data.sh biopax3" \
-                    'KINDS="ko inhibit agonise context"'
-            fi
-            echo "  (overlays the Disease pathway; fetches reaction info if not cached)"
-            uv run --no-sync python -m reactome_graphs.disease_corpus || true
-            require "$DISEASE_PKL" "the gof class" \
-                "uv run --no-sync python -m reactome_graphs.disease_corpus" \
-                'KINDS="ko inhibit agonise context"'
-        fi
-        if [ "$need_hpa" = 1 ]; then
-            echo "the context class needs $HPA_TSV -- fetching it here"
-            # Check rather than trust the exit code: the hpa target ends in a
-            # Python subset step guarded by `|| echo`, so it can exit 0 having
-            # written nothing.
-            scripts/download_data.sh hpa || true
-            require "$HPA_TSV" "the context class" \
-                "scripts/download_data.sh hpa" \
-                'KINDS="ko gof inhibit agonise"'
-        fi
+        exit 0
     fi
 
     case "$want" in
