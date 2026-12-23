@@ -60,6 +60,8 @@ class _HypergraphMixin:
         self,
         filename: str,
         logger: typing.Optional[logging.Logger] = None,
+        grafts: typing.Iterable = (),
+        release_dates: typing.Optional[dict] = None,
     ):
         """Parse a BioPAX Level 3 file into a directed HyperNetX hypergraph.
 
@@ -77,6 +79,11 @@ class _HypergraphMixin:
             Path to the BioPAX Level 3 (.owl) file.
         logger : logging.Logger, optional
             Logger for debug/info output.
+        grafts : iterable of ``reactome_graphs.graft.Graft``
+            Entities and reactions Reactome lacks, applied after parsing.
+        release_dates : dict, optional
+            {reaction stable ID: 'YYYY-MM-DD'} (``reactome_graphs.release``),
+            put on reaction hyperedges as ``release_date``.
 
         Returns
         -------
@@ -96,6 +103,12 @@ class _HypergraphMixin:
 
         self._log("info", f"Building HyperNetX hypergraph from BioPAX file: {filename}")
         self.parse_biopax3_file(filename)
+        for graft in grafts:
+            graft.apply(self)
+        if release_dates is not None:
+            from ..release import annotate_release_dates
+
+            annotate_release_dates(self, release_dates)
 
         # Reset caches (same pattern as the NetworkX builder)
         self._label_cache = {}
@@ -108,13 +121,13 @@ class _HypergraphMixin:
         seen_complexes: set = set()
 
         # Per-reaction-type counters for readable names
-        n_reaction = n_translocation = n_catalysis = n_complex = 0
+        n_reaction = n_translocation = n_catalysis = n_regulation = n_complex = 0
 
-        # Sort steps by (pathway, local_order) so global_rank lines up with
+        # Sort steps by global nextStep depth so global_rank lines up with
         # the NetworkX builder. Keeps time values consistent between the two.
         order_items = sorted(
             self.reactionOrder.items(),
-            key=lambda kv: self.step_order.get(kv[0], ("~", 10**9)),
+            key=lambda kv: self._step_sort_key(kv[0]),
         )
         iterator = (
             tqdm(order_items, desc="Building hypergraph", disable=not TQDM_AVAILABLE)
@@ -144,6 +157,7 @@ class _HypergraphMixin:
             n_reaction += counts["reaction"]
             n_translocation += counts["translocation"]
             n_catalysis += counts["catalysis"]
+            n_regulation += counts["regulation"]
             n_complex += counts["complex"]
             global_rank += 1
 
@@ -163,6 +177,7 @@ class _HypergraphMixin:
             n_reaction += counts["reaction"]
             n_translocation += counts["translocation"]
             n_catalysis += counts["catalysis"]
+            n_regulation += counts["regulation"]
             n_complex += counts["complex"]
             global_rank += 1
             unstepped += 1
@@ -201,7 +216,7 @@ class _HypergraphMixin:
             "info",
             f"Created {len(hyperedges)} hyperedges: "
             f"{n_reaction} reactions ({n_reaction // 3 if n_reaction else 0} triples), "
-            f"{n_translocation} translocations, {n_catalysis} catalysis, "
+            f"{n_translocation} translocations, {n_catalysis} catalysis, {n_regulation} regulation, "
             f"{n_complex} complexes ({orphan_complex_count} orphan)",
         )
 
@@ -243,7 +258,13 @@ class _HypergraphMixin:
 
         Returns a dict of counts: {'reaction', 'translocation', 'catalysis', 'complex'}.
         """
-        counts = {"reaction": 0, "translocation": 0, "catalysis": 0, "complex": 0}
+        counts = {
+            "reaction": 0,
+            "translocation": 0,
+            "catalysis": 0,
+            "regulation": 0,
+            "complex": 0,
+        }
 
         left_entities, right_entities, reaction_type = self.reactions[reaction_id]
         pathway_name = self.reaction_to_pathway.get(reaction_id)
@@ -272,6 +293,10 @@ class _HypergraphMixin:
             "pathway": pathway_name,
             "local_order": local_order,
             "reaction_type": reaction_type,
+            "event_type": self.reaction_events.get(reaction_id, {}).get("event_type"),
+            "order_confidence": self.reaction_order_confidence.get(reaction_id, "unlinked"),
+            "stable_id": self.reaction_meta.get(reaction_id, {}).get("stable_id") or reaction_id,
+            "release_date": self.reaction_meta.get(reaction_id, {}).get("release_date"),
         }
 
         # ── translocation: a single directed edge (tail ⇒ head) ───────────
@@ -355,6 +380,29 @@ class _HypergraphMixin:
                         "control_type": catalysis_meta["controlType"],
                     }
                     counts["catalysis"] += 1
+
+            # ── regulation (bp:Control): same shape as catalysis ──────────
+            if expanded_left:
+                for i, control in enumerate(self.control_dets.get(reaction_id, ())):
+                    regulators = list(
+                        dict.fromkeys(self._expand_single_entity(control["controller"]))
+                    )
+                    if not regulators:
+                        continue
+                    reg_tail = f"regulation_tail_{reaction_id}_{i}"
+                    reg_head = f"regulation_head_{reaction_id}_{i}"
+                    for name, nodes, direction in (
+                        (reg_tail, regulators, "tail"),
+                        (reg_head, expanded_left, "head"),
+                    ):
+                        hyperedges[name] = nodes
+                        edge_attrs[name] = {
+                            **base_attrs,
+                            "type": "regulation",
+                            "direction": direction,
+                            "control_type": control["controlType"],
+                        }
+                    counts["regulation"] += 1
 
         # ── complex hyperedges for any complex referenced here ────────────
         # Because we flattened above, the reaction's own node-set doesn't
@@ -488,21 +536,34 @@ class _HypergraphMixin:
         return node_attrs
 
     def _attach_properties(self, H, node_attrs: dict, edge_attrs: dict):
-        """Best-effort metadata attachment that works across HyperNetX versions."""
+        """Best-effort metadata attachment that works across HyperNetX versions.
+
+        HyperNetX >= 2.3 stores properties in ``H.nodes.property_store`` /
+        ``H.edges.property_store``; older 2.x exposed a per-element ``.attrs``
+        dict. If neither works the dicts are kept on ``H._node_attributes`` /
+        ``H._edge_attributes``.
+        """
+        def _store(view, attrs: dict):
+            store = getattr(view, "property_store", None)
+            if store is not None and hasattr(store, "set_property"):
+                for uid, props in attrs.items():
+                    if uid in view:
+                        for k, v in props.items():
+                            store.set_property(uid, k, v)
+                return
+            for uid, props in attrs.items():
+                if uid in view:
+                    for k, v in props.items():
+                        view[uid].attrs[k] = v
+
         try:
-            for node, attrs in node_attrs.items():
-                if node in H.nodes:
-                    for k, v in attrs.items():
-                        H.nodes[node].attrs[k] = v
-            for edge, attrs in edge_attrs.items():
-                if edge in H.edges:
-                    for k, v in attrs.items():
-                        H.edges[edge].attrs[k] = v
-            self._log("debug", "Metadata attached via per-element attrs")
-        except (AttributeError, KeyError):
+            _store(H.nodes, node_attrs)
+            _store(H.edges, edge_attrs)
+            self._log("debug", "Metadata attached to HyperNetX properties")
+        except (AttributeError, KeyError, TypeError):
             self._log(
                 "warning",
-                "HyperNetX attrs API unavailable — storing as _node_attributes/_edge_attributes",
+                "HyperNetX property API unavailable — storing as _node_attributes/_edge_attributes",
             )
             H._node_attributes = node_attrs
             H._edge_attributes = edge_attrs

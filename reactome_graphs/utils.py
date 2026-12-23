@@ -29,30 +29,42 @@ def download_list_of_pathways(save_dir: str = "./"):
 def fetch_biopax_xml_bytes(id: str) -> bytes:
     """Fetch a single BioPAX Level 3 file's raw XML bytes by Reactome pathway ID.
 
+    Uses the per-pathway exporter only (no bulk fallback). The exporter sometimes answers HTTP 200
+    with an error message as the body; that raises instead of returning it.
+
     Args:
         id (str): Reactome pathway ID (e.g., "R-HSA-199420").
 
     Returns:
         bytes: The raw BioPAX XML content.
     """
-    url = f"https://reactome.org/ReactomeRESTfulAPI/RESTfulWS/biopaxExporter/Level3/{id.strip('R-HSA-')}"
-    res = requests.get(url, timeout=60)
+    from .sources import EXPORTER_URL, STABLE_ID, BioPAXFetchError, looks_like_biopax
+
+    m = STABLE_ID.match(id)
+    db_id = m.group(2) if m else id
+    res = requests.get(EXPORTER_URL.format(db_id=db_id), timeout=60)
     res.raise_for_status()
+    if not looks_like_biopax(res.content):
+        raise BioPAXFetchError(f"Exporter returned no BioPAX for {id}: {res.content[:120]!r}")
     return res.content
 
 
-def download_single_biopax_file_by_pathway_id(id: str, save_dir: str = "./"):
+def download_single_biopax_file_by_pathway_id(id: str, save_dir: str = "./", use_bulk: bool = True):
     """Download a single BioPAX Level 3 file by Reactome pathway ID.
 
-    Fetches the BioPAX XML file corresponding to the given Reactome pathway ID
-    from the Reactome REST API and saves it locally.
+    Tries the per-pathway exporter, then falls back to extracting the pathway
+    from Reactome's bulk BioPAX download (see ``reactome_graphs.sources``).
+    Saves ``{save_dir}/{id}.xml`` and returns its path.
 
     Args:
         id (str): Reactome pathway ID (e.g., "R-HSA-199420").
-        save_dir (str, optional): Directory path to save the BioPAX XML file. Defaults to "./".
+        save_dir (str, optional): Directory to save the BioPAX XML file. Defaults to "./".
+        use_bulk (bool, optional): Fall back to the bulk download (~174 MB zip)
+            if the per-pathway exporter fails. Defaults to True.
     """
-    with open(f"{save_dir}{id}.xml", "wb") as out_file:
-        out_file.write(fetch_biopax_xml_bytes(id))
+    from .sources import fetch_biopax
+
+    return fetch_biopax(id, cache_dir=save_dir, use_bulk=use_bulk)
 
 
 def search_pathways(query: str, species: str = "Homo sapiens", limit: int = 10) -> List[dict]:
@@ -144,3 +156,28 @@ def download_uniprot_json_from_accession_id(uniprot_ids: List[str]):
                     request_success = True
             else:
                 time.sleep(0.1)
+
+
+def normalise_uniprot(accession: str | None) -> str:
+    """'UniProt:P43403-2' -> 'P43403'."""
+    return (accession or "").removeprefix("UniProt:").split("-")[0]
+
+
+def pathway_reactions(parser, pathway_name: str) -> set[str]:
+    """All reaction IDs in the sub-pathway tree rooted at ``pathway_name``."""
+    by_name = {name: pid for pid, name in parser.pathway_names.items()}
+    if pathway_name not in by_name:
+        raise KeyError(f"Unknown pathway {pathway_name!r}")
+    out: set[str] = set()
+    stack, seen = [by_name[pathway_name]], set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        for comp in parser.pathway_components.get(pid, ()):
+            if comp in parser.reactions:
+                out.add(comp)
+            elif comp in parser.pathway_components:
+                stack.append(comp)
+    return out

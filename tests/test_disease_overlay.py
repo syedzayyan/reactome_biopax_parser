@@ -526,3 +526,61 @@ class TestDiseaseOverlayFull:
             assert G.in_degree(dn) > 0, (
                 f"Disease node {dn!r} has no incoming edges"
             )
+
+
+# ---------------------------------------------------------------------------
+# Data-dependent: overlay without the synthetic [DISEASE] sink
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def tlr_overlay_no_sink():
+    if not _DATA_AVAILABLE:
+        pytest.skip("data files not present")
+    hp = ReactomeBioPAX(uniprot_accession_num=False)
+    G_healthy = hp.parse_biopax_into_networkx(str(HEALTHY_TLR_FILE))
+    overlay = DiseaseOverlay(ReactomeBioPAX, hp, phenotype_sink=False)
+    return overlay.apply(G_healthy, str(DISEASE_FILE))
+
+
+class TestDiseaseOverlayNoSink:
+    def test_no_phenotype_nodes(self, tlr_overlay_no_sink):
+        G = tlr_overlay_no_sink.graph
+        assert tlr_overlay_no_sink.disease_nodes == []
+        assert not any(
+            d.get("type") == "disease_phenotype" for _, d in G.nodes(data=True)
+        )
+
+    def test_no_sink_edges(self, tlr_overlay_no_sink):
+        G = tlr_overlay_no_sink.graph
+        sink_types = {"loss_of_function", "aberrant_product", "disease_progression"}
+        assert not any(d.get("type") in sink_types for *_, d in G.edges(data=True))
+
+    def test_branch_edges_kept(self, tlr_overlay_no_sink):
+        G = tlr_overlay_no_sink.graph
+        assert any(d.get("type") == "disease_branch" for *_, d in G.edges(data=True))
+
+    def test_disease_context_on_variants(self, tlr_overlay_no_sink):
+        G = tlr_overlay_no_sink.graph
+        muts = [n for n, d in G.nodes(data=True) if d.get("type") == "mutant_variant"]
+        assert muts
+        for m in muts:
+            d = G.nodes[m]
+            assert d.get("disease_label")
+            assert d.get("effect") in {"loss_of_function", "aberrant"}
+
+    def test_same_variants_as_with_sink(self, tlr_overlay, tlr_overlay_no_sink):
+        _, with_sink = tlr_overlay
+        def muts(G):
+            return {n for n, d in G.nodes(data=True) if d.get("type") == "mutant_variant"}
+        assert muts(with_sink.graph) == muts(tlr_overlay_no_sink.graph)
+
+    def test_variants_are_typed(self, tlr_overlay_no_sink):
+        G = tlr_overlay_no_sink.graph
+        muts = [d for _, d in G.nodes(data=True) if d.get("type") == "mutant_variant"]
+        for d in muts:
+            assert d["disease_reactions"] and set(d["effects"]) == set(d["disease_reactions"])
+            assert set(d["effects"].values()) <= {"loss_of_function", "gain_of_function"}
+        # IRAK4 / MYD88 variants carry parsed protein changes (uniprot, position, kind)
+        parsed = [v for d in muts for v in d["variants"]]
+        assert parsed and all({"uniprot", "position", "kind", "label"} <= set(v) for v in parsed)

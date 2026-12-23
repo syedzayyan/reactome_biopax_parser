@@ -155,6 +155,21 @@ class TestParser:
 # ---------------------------------------------------------------------------
 
 
+def _download_tiny(tiny_id, tmp_path):
+    """Exporter-only download; skip (not fail) while Reactome's exporter is down.
+
+    use_bulk=False keeps CI from pulling the ~174 MB bulk zip per test.
+    """
+    from reactome_graphs.sources import BioPAXFetchError
+
+    try:
+        download_single_biopax_file_by_pathway_id(
+            tiny_id, save_dir=str(tmp_path) + "/", use_bulk=False
+        )
+    except BioPAXFetchError as exc:
+        pytest.skip(f"Reactome per-pathway exporter unavailable: {exc}")
+
+
 class TestDownload:
     """Download a small pathway and verify the file was created."""
 
@@ -162,7 +177,7 @@ class TestDownload:
         _require_network(request)
         # R-HSA-168888 is a tiny 3-reaction pathway — fast to download.
         tiny_id = "R-HSA-168888"
-        download_single_biopax_file_by_pathway_id(tiny_id, save_dir=str(tmp_path) + "/")
+        _download_tiny(tiny_id, tmp_path)
         out = tmp_path / f"{tiny_id}.xml"
         assert out.exists(), f"Expected downloaded file at {out}"
         assert out.stat().st_size > 0, "Downloaded file is empty"
@@ -171,7 +186,7 @@ class TestDownload:
         _require_network(request)
         import xml.etree.ElementTree as ET
         tiny_id = "R-HSA-168888"
-        download_single_biopax_file_by_pathway_id(tiny_id, save_dir=str(tmp_path) + "/")
+        _download_tiny(tiny_id, tmp_path)
         out = tmp_path / f"{tiny_id}.xml"
         # Should parse without raising.
         ET.parse(str(out))
@@ -180,7 +195,7 @@ class TestDownload:
         """Download R-HSA-168888, parse it, check the resulting graph."""
         _require_network(request)
         tiny_id = "R-HSA-168888"
-        download_single_biopax_file_by_pathway_id(tiny_id, save_dir=str(tmp_path) + "/")
+        _download_tiny(tiny_id, tmp_path)
         out = tmp_path / f"{tiny_id}.xml"
         p = ReactomeBioPAX(uniprot_accession_num=False)
         G = p.parse_biopax_into_networkx(str(out))

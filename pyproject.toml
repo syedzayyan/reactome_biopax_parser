@@ -8,20 +8,56 @@ requires-python = ">=3.10"
 
 dependencies = [
     "networkx",
-    "requests",
+    "numpy",
+    "openpyxl>=3.1.5",
     "pandas",
+    "requests",
     "tqdm",
 ]
 
 [project.optional-dependencies]
-# Graph ML stack (install when needed). Kept out of the base dependencies so
-# the parsing/download side of the package (reactome_graphs.parser,
-# reactome_graphs.utils, reactome_graphs.browser) stays installable in
-# environments without a working torch build — e.g. Pyodide, where torch
-# isn't available at all.
+# Kept out of the base install so the parsing / download side of the package
+# (reactome_graphs.parser, .utils, .variants) stays installable without
+# torch.
+
+# PyTorch Geometric export (NodeFeaturiser.to_pyg) and GNN training.
 gnn = [
     "torch>=2.2",
     "torch-geometric>=2.5",
+]
+# Node features: ESM-2 protein embeddings (transformers) and Morgan
+# fingerprints for small molecules (rdkit).
+ml-feat = [
+    "torch>=2.2",
+    "transformers>=4.40",
+    "rdkit",
+]
+# rl.gym_env: the Gymnasium-compliant wrapper around CascadeEnv, so outside
+# implementations (SB3, CleanRL, RLlib) can be pointed at the environment.
+# The agents in rl/ use CascadeEnv directly and do not need this.
+gym = [
+    "gymnasium>=0.29",
+]
+# parse_biopax_into_hypergraph. HyperNetX 2.3 breaks on pandas 3
+# ('DataFrame' object has no attribute 'misc_properties').
+hypergraph = [
+    "hypernetx>=2.3",
+    "pandas<3",
+]
+# PathwaySet.summary_figure (pathway_comp.py).
+viz = [
+    "matplotlib",
+]
+# reactome_graphs.neo4j_to_nx (reading a local Reactome graph database).
+neo4j = [
+    "neo4j",
+]
+all = [
+    "reactome-graphs[gnn,ml-feat,hypergraph,viz,neo4j,context]",
+]
+# reactome_graphs.context.tabula_sapiens (.h5ad pseudobulk).
+context = [
+    "anndata>=0.11.4",
 ]
 
 [build-system]

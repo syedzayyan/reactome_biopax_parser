@@ -5,6 +5,10 @@ import xml.etree.ElementTree as ET
 
 import networkx as nx
 
+from .entity_states import assign_state_labels
+from .event_types import classify_reactions
+from .order_quality import compute_order_quality, order_report
+
 # Conditional tqdm import
 try:
     from tqdm import tqdm
@@ -27,6 +31,7 @@ namespaces = {
 }
 
 ID_RDF_STRING = "{%s}ID" % namespaces["rdf"]
+_PROVENANCE_COMMENT = re.compile(r"^(Authored|Reviewed|Edited|Revised|Reactome DB_ID):")
 RESOUCE_RDF_STRING = "{%s}resource" % namespaces["rdf"]
 
 
@@ -44,22 +49,31 @@ class _ParserBase:
         if self.logger is not None:
             getattr(self.logger, level)(message)
 
-    def parse_biopax3_file(self, filename: str):
-        r"""Parse a BioPAX Level 3 XML file and populate internal data structures.
+    def parse_biopax3_file(self, filename, cache_dir: str = "data/biopax3"):
+        r"""Parse a BioPAX Level 3 document and populate internal data structures.
 
         Args:
-            filename (str): Path to the BioPAX Level 3 file.
+            filename: a path, a Reactome stable ID ("R-HSA-168256", downloaded
+                and cached in ``cache_dir`` if needed), a URL, raw XML bytes,
+                or a binary file object. See ``reactome_graphs.sources``.
+            cache_dir: where stable-ID downloads are cached.
         """
-        self._log("info", f"Starting parse of BioPAX file: {filename}")
-        self.tree = ET.parse(filename)
+        from ..sources import resolve_source
+
+        self._log("info", f"Starting parse of BioPAX file: {filename if not isinstance(filename, (bytes, bytearray)) else '<bytes>'}")
+        self.tree = ET.parse(resolve_source(filename, cache_dir=cache_dir))
         self._log("debug", "XML tree loaded successfully")
 
         self._log("debug", "Parsing cellular locations...")
         self.__parse_unixrefs()
         self.__parse_cellular_location()
 
+        self._log("debug", "Parsing modification features...")
+        self.__parse_modification_features()
+
         self._log("debug", "Parsing Proteins...")
         self.proteinRefs = self.__parse_entity_refs("ProteinReference")
+        self.protein_genes = self._parse_gene_names("ProteinReference")
         self.dnaRefs = self.__parse_entity_refs("DnaReference")
         self.rnaRefs = self.__parse_entity_refs("RnaReference")
         self.small_mol_refs = self.__parse_entity_refs("SmallMoleculeReference")
@@ -82,6 +96,9 @@ class _ParserBase:
         self._log("debug", "Parsing catalysis...")
         self.__parse_catalysis()
 
+        self._log("debug", "Parsing regulation (Control)...")
+        self.__parse_controls()
+
         self._log("debug", "Parsing protein complexes...")
         self.__parse_protein_complexes()
 
@@ -94,6 +111,17 @@ class _ParserBase:
 
         self._log("debug", "Parsing stoichiometry...")
         self.__parse_stoichometry()
+        self._resolve_reaction_stoichiometry()
+
+        self._log("debug", "Classifying reaction event types...")
+        self.reaction_events = classify_reactions(self)
+
+        self._log("debug", "Scoring step-order confidence...")
+        compute_order_quality(self)
+
+        self._log("debug", "Assigning entity states and node labels...")
+        n = assign_state_labels(self)
+        self._log("debug", f"{n} labels disambiguated by entity state")
 
         self._log("info", "BioPAX file parsing complete")
 
@@ -118,6 +146,7 @@ class _ParserBase:
         """
         # --- pass 1: collect names, direct component lists, parent sets ---
         pathway_names: dict[str, str] = {}  # pid -> display name
+        pathway_stable_ids: dict[str, str | None] = {}  # pid -> R-HSA-...
         id_to_components: dict[str, list] = {}  # pid -> [component ids]
         raw_parents: dict[str, list] = {}  # component_id -> [parent pids]
         id_to_steps: dict[str, int] = {}  # component_id -> [parent pids]
@@ -133,6 +162,17 @@ class _ParserBase:
 
             name_el = pathway.find("biopax:displayName", namespaces)
             pathway_names[pid] = name_el.text.strip() if name_el is not None else pid
+            pathway_stable_ids[pid] = next(
+                (
+                    x["DB_ID"]
+                    for x in (
+                        self.uniXrefs.get(xr.get(RESOUCE_RDF_STRING, "").strip("#"), {})
+                        for xr in pathway.findall("biopax:xref", namespaces)
+                    )
+                    if str(x.get("DB_ID", "")).startswith("R-")
+                ),
+                None,
+            )
             components = []
             for component in pathway.findall("biopax:pathwayComponent", namespaces):
                 cid = component.get(RESOUCE_RDF_STRING, "").strip("#")
@@ -178,11 +218,24 @@ class _ParserBase:
             sid: pid for pid, sids in id_to_steps.items() for sid in sids
         }
         self.pathway_names = pathway_names  # expose for downstream use
+        self.pathway_components = id_to_components  # pid -> [component ids]
+        self.pathway_stable_ids = pathway_stable_ids
 
         self._log(
             "debug",
             f"Mapped {len(self.reaction_to_pathway)} reactions to their most-specific pathway",
         )
+
+    def _parse_gene_names(self, biopax_type: str) -> dict:
+        """{reference ID: gene symbol}. Reactome reference entities list
+        "UniProt:P01133 EGF" and then the bare symbol "EGF" as names."""
+        out = {}
+        for ref in self.tree.findall(f"biopax:{biopax_type}", namespaces):
+            names = [n.text.strip() for n in ref.findall("biopax:name", namespaces) if n.text]
+            symbol = next((n for n in names if ":" not in n and " " not in n), None)
+            if symbol:
+                out[ref.get(ID_RDF_STRING, None)] = symbol
+        return out
 
     def __parse_entity_refs(self, biopax_type: str) -> dict:
         refs = {}
@@ -269,11 +322,41 @@ class _ParserBase:
             ]
 
             ref_id = None
+            ref_key = None
             if ref_store is not None:
                 entity_ref_el = entity.find("biopax:entityReference", namespaces)
                 if entity_ref_el is not None:
                     ref_key = entity_ref_el.get(RESOUCE_RDF_STRING, None).strip("#")
                     ref_id = ref_store.get(ref_key, None)
+
+            modifications = sorted(
+                self.modification_features[fid]
+                for fid in (
+                    f.get(RESOUCE_RDF_STRING, "").strip("#")
+                    for f in entity.findall("biopax:feature", namespaces)
+                )
+                if fid in self.modification_features
+            )
+            # (term, residue position) per ModificationFeature, positions
+            # needed for variants ("L-leucine removal" at 858 = EGFR L858*)
+            modification_sites = [
+                (self.modification_feature_sites[fid]["term"],
+                 self.modification_feature_sites[fid]["position"])
+                for fid in (
+                    f.get(RESOUCE_RDF_STRING, "").strip("#")
+                    for f in entity.findall("biopax:feature", namespaces)
+                )
+                if fid in self.modification_feature_sites
+            ]
+
+            fragments = sorted(
+                self.fragment_features[fid]
+                for fid in (
+                    f.get(RESOUCE_RDF_STRING, "").strip("#")
+                    for f in entity.findall("biopax:feature", namespaces)
+                )
+                if fid in self.fragment_features
+            )
 
             record = {
                 "name": dis_name,
@@ -283,6 +366,10 @@ class _ParserBase:
                 "ref_id": ref_id,
                 "xref": xref,
                 "color": color,
+                "entity_ref_key": ref_key,
+                "modifications": modifications,
+                "modification_sites": modification_sites,
+                "fragments": fragments,
             }
 
             members = [
@@ -293,6 +380,7 @@ class _ParserBase:
             # Protein-specific extras
             if biopax_type == "Protein":
                 record["ref_id"] = None  # proteins use uniprot_id instead
+                record["gene"] = self.protein_genes.get(ref_key)
                 if self.uniprot_accession_num:
                     record["uniprot_id"] = ref_id
 
@@ -426,6 +514,96 @@ class _ParserBase:
 
         self._log("info", f"Parsed {len(self.catalysis_dets)} catalysis reactions")
 
+    def __parse_controls(self):
+        """Parse bp:Control (regulation) elements.
+
+        Reactome encodes positive/negative regulation of a reaction as Control
+        (distinct from Catalysis). A reaction can have several, so values are
+        lists: {controlled_reaction_id: [{controlType, controller, uniXref}]}.
+        """
+        self.control_dets = {}
+        n = 0
+        for control in self.tree.findall("biopax:Control", namespaces):
+            controller_el = control.find("biopax:controller", namespaces)
+            controlled_el = control.find("biopax:controlled", namespaces)
+            if controller_el is None or controlled_el is None:
+                continue
+            ct_el = control.find("biopax:controlType", namespaces)
+            self.control_dets.setdefault(
+                controlled_el.get(RESOUCE_RDF_STRING, "").strip("#"), []
+            ).append(
+                {
+                    "controlType": ct_el.text.strip("#")
+                    if ct_el is not None
+                    else "ACTIVATION",
+                    "controller": controller_el.get(RESOUCE_RDF_STRING, "").strip("#"),
+                    "uniXref": [
+                        xref.get(RESOUCE_RDF_STRING, None)
+                        for xref in control.findall("biopax:xref", namespaces)
+                    ],
+                }
+            )
+            n += 1
+
+        self._log(
+            "info",
+            f"Parsed {n} regulation controls on {len(self.control_dets)} reactions",
+        )
+
+    def __parse_modification_features(self):
+        """Map ModificationFeature ID -> PSI-MOD term (e.g. 'O-phospho-L-serine')."""
+        vocab = {}
+        for v in self.tree.findall("biopax:SequenceModificationVocabulary", namespaces):
+            term_el = v.find("biopax:term", namespaces)
+            if term_el is not None and term_el.text:
+                vocab[v.get(ID_RDF_STRING)] = term_el.text.strip()
+
+        # SequenceSite / SequenceInterval -> residue position(s)
+        site_pos = {}
+        for site in self.tree.findall("biopax:SequenceSite", namespaces):
+            pos_el = site.find("biopax:sequencePosition", namespaces)
+            if pos_el is not None and pos_el.text and pos_el.text.strip().lstrip("-").isdigit():
+                site_pos[site.get(ID_RDF_STRING)] = int(pos_el.text)
+        interval_pos = {}
+        for iv in self.tree.findall("biopax:SequenceInterval", namespaces):
+            b = iv.find("biopax:sequenceIntervalBegin", namespaces)
+            e = iv.find("biopax:sequenceIntervalEnd", namespaces)
+            if b is not None and e is not None:
+                interval_pos[iv.get(ID_RDF_STRING)] = (
+                    site_pos.get(b.get(RESOUCE_RDF_STRING, "").strip("#")),
+                    site_pos.get(e.get(RESOUCE_RDF_STRING, "").strip("#")),
+                )
+
+        self.modification_features = {}  # mf ID -> PSI-MOD term (typed only)
+        # mf ID -> {"term", "position", "interval"}; includes untyped features,
+        # which in disease files often mark the replacement side of a variant
+        self.modification_feature_sites = {}
+        for mf in self.tree.findall("biopax:ModificationFeature", namespaces):
+            mf_id = mf.get(ID_RDF_STRING)
+            mt = mf.find("biopax:modificationType", namespaces)
+            term = vocab.get(mt.get(RESOUCE_RDF_STRING, "").strip("#")) if mt is not None else None
+            if term:
+                self.modification_features[mf_id] = term
+            loc = mf.find("biopax:featureLocation", namespaces)
+            loc_id = loc.get(RESOUCE_RDF_STRING, "").strip("#") if loc is not None else None
+            self.modification_feature_sites[mf_id] = {
+                "term": term,
+                "position": site_pos.get(loc_id),
+                "interval": interval_pos.get(loc_id),
+            }
+
+        # FragmentFeature ID -> (begin, end): cleavage products, e.g. HBEGF(149-208)
+        self.fragment_features = {}
+        for ff in self.tree.findall("biopax:FragmentFeature", namespaces):
+            loc = ff.find("biopax:featureLocation", namespaces)
+            loc_id = loc.get(RESOUCE_RDF_STRING, "").strip("#") if loc is not None else None
+            if loc_id in interval_pos:
+                self.fragment_features[ff.get(ID_RDF_STRING)] = interval_pos[loc_id]
+
+        self._log(
+            "info", f"Parsed {len(self.modification_features)} modification features"
+        )
+
     def __parse_protein_complexes(self):
         r"""Parse protein complex entities from the BioPAX file.
 
@@ -527,10 +705,11 @@ class _ParserBase:
         for physEntity in iterator:
             ID = physEntity.get("{%s}ID" % namespaces["rdf"], None)
             disName = physEntity.find("biopax:displayName", namespaces).text
+            # Some generic entities (e.g. in Developmental Biology) have no
+            # cellularLocation; treat it as unknown rather than crashing.
+            loc_el = physEntity.find("biopax:cellularLocation", namespaces)
             cellularLocation = (
-                physEntity.find("biopax:cellularLocation", namespaces)
-                .get(RESOUCE_RDF_STRING, None)
-                .strip("#")
+                loc_el.get(RESOUCE_RDF_STRING, "").strip("#") if loc_el is not None else None
             )
             xref = [
                 xre.get(RESOUCE_RDF_STRING, None).strip("#")
@@ -601,6 +780,18 @@ class _ParserBase:
             self.uniXrefs[xrefID] = {"DB_NAME": db_name, "DB_ID": db_id}
 
         self._log("info", f"Parsed {len(self.uniXrefs)} UniXrefs")
+
+        # RelationshipXrefs (e.g. COSMIC / ClinGen on disease variants) are kept
+        # separately so entity "xref" lists keep their existing contents.
+        self.relationship_xrefs = {}
+        for rx in self.tree.findall("biopax:RelationshipXref", namespaces):
+            db_el = rx.find("biopax:db", namespaces)
+            id_el = rx.find("biopax:id", namespaces)
+            if db_el is not None and id_el is not None:
+                self.relationship_xrefs[rx.get(ID_RDF_STRING)] = {
+                    "DB_NAME": db_el.text,
+                    "DB_ID": id_el.text,
+                }
 
     def __parse_reaction_order(self):
         r"""Parse the order of biochemical pathway steps.
@@ -687,6 +878,40 @@ class _ParserBase:
                     depth[sid] = max_depth + 1
                 self.step_order[sid] = (pid, depth[sid])
 
+        # ---- global traversal: depth over the whole nextStep DAG ----
+        # nextStep links cross sub-pathway boundaries (e.g. Downstream TCR
+        # signaling -> CD28 dependent PI3K/Akt signaling), so the file encodes
+        # a pathway-wide order. Depth is computed on the condensation so the
+        # rare nextStep cycles collapse to a single depth.
+        step_dag = nx.DiGraph()
+        step_dag.add_nodes_from(self.reactionOrder)
+        for sid, (_, next_steps) in self.reactionOrder.items():
+            step_dag.add_edges_from(
+                (sid, ns) for ns in next_steps if ns in self.reactionOrder
+            )
+        condensed = nx.condensation(step_dag)
+        scc_depth: dict[int, int] = {}
+        for c in nx.topological_sort(condensed):
+            preds = list(condensed.predecessors(c))
+            scc_depth[c] = 1 + max(scc_depth[p] for p in preds) if preds else 0
+        mapping = condensed.graph["mapping"]
+        self.global_step_depth = {
+            sid: scc_depth[mapping[sid]] for sid in self.reactionOrder
+        }
+
+    def order_report(self, verbose: bool = True) -> dict:
+        """How far this file's step order can be trusted; see order_quality.py."""
+        return order_report(self, verbose=verbose)
+
+    def _step_sort_key(self, step_id: str) -> tuple:
+        """Sort key giving a linear extension of the global nextStep DAG.
+
+        Global depth first; ties (genuinely parallel steps) are broken by
+        (pathway_id, local_order, step_id) for determinism.
+        """
+        pid, local = self.step_order.get(step_id, ("~", 10**9))
+        return (self.global_step_depth.get(step_id, 10**9), pid, local, step_id)
+
     def __parse_reactions(self):
         reactions_list = list(
             self.tree.findall("biopax:BiochemicalReaction", namespaces)
@@ -694,6 +919,7 @@ class _ParserBase:
         self._log("debug", f"Found {len(reactions_list)} biochemical reactions")
 
         self.reactions = {}
+        self.reaction_meta = {}
         skipped = 0
 
         for biochemreac in reactions_list:
@@ -711,13 +937,40 @@ class _ParserBase:
 
             ID = biochemreac.get("{%s}ID" % namespaces["rdf"])
 
-            # display_name_el = biochemreac.find("biopax:displayName", namespaces)
-
-            # display_name = (
-            #     display_name_el.text.strip().lower()
-            #     if display_name_el is not None and display_name_el.text
-            #     else ""
-            # )
+            # Reactome has no reaction-type class; the hints live in the
+            # displayName ("X phosphorylates Y") and free-text summation
+            # comments. Curator provenance comments are dropped.
+            name_el = biochemreac.find("biopax:displayName", namespaces)
+            stable_id = next(
+                (
+                    x["DB_ID"]
+                    for x in (
+                        self.uniXrefs.get(xr.get(RESOUCE_RDF_STRING, "").strip("#"), {})
+                        for xr in biochemreac.findall("biopax:xref", namespaces)
+                    )
+                    if str(x.get("DB_ID", "")).startswith("R-")
+                ),
+                None,
+            )
+            self.reaction_meta[ID] = {
+                "name": name_el.text.strip() if name_el is not None and name_el.text else "",
+                "stable_id": stable_id,
+                "description": " ".join(
+                    c.text.strip()
+                    for c in biochemreac.findall("biopax:comment", namespaces)
+                    if c.text and not _PROVENANCE_COMMENT.match(c.text)
+                ),
+                "ec_numbers": [
+                    e.text.strip()
+                    for e in biochemreac.findall("biopax:eCNumber", namespaces)
+                    if e.text
+                ],
+                # resolved to {entity ID: coefficient} once Stoichiometry is parsed
+                "stoichiometry_refs": [
+                    s.get(RESOUCE_RDF_STRING, "").strip("#")
+                    for s in biochemreac.findall("biopax:participantStoichiometry", namespaces)
+                ],
+            }
 
             is_translocation = self._is_translocation(lefties, righties)
             is_broadcast = self._is_broadcast_reaction(lefties, righties)
@@ -731,6 +984,22 @@ class _ParserBase:
                 self.reactions[ID] = (lefties, righties, "reaction")
 
         self._log("info", f"Parsed {len(self.reactions)} reactions ({skipped} skipped)")
+
+    def _resolve_reaction_stoichiometry(self) -> None:
+        """``reaction_meta[r]["stoichiometry"]`` = {entity ID: coefficient}.
+        Reactome lists participantStoichiometry only where it isn't 1, so a
+        missing entity means 1."""
+        for meta in self.reaction_meta.values():
+            out = {}
+            for sid in meta.pop("stoichiometry_refs", ()):
+                st = self.stoichometry.get(sid)
+                if not st:
+                    continue
+                try:
+                    out[st["physicalEntity"].lstrip("#")] = float(st["stoichiometricCoefficient"])
+                except (TypeError, ValueError):
+                    pass
+            meta["stoichiometry"] = out
 
     def _is_broadcast_reaction(self, lefties: list, righties: list) -> bool:
         """

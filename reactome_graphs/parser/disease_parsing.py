@@ -72,6 +72,8 @@ from dataclasses import dataclass, field
 
 import networkx as nx
 
+from .entity_states import _record
+
 # ---------------------------------------------------------------------------
 # Namespace / ID helpers (mirror _ParserBase)
 # ---------------------------------------------------------------------------
@@ -211,6 +213,31 @@ class DiseaseOverlay:
         If True (default), when a left-side complex from the disease file
         cannot be matched to the healthy graph directly, its leaf protein/
         molecule components are tried individually as branch nodes.
+    phenotype_sink :
+        If True (default), add a synthetic ``[DISEASE]`` phenotype node and
+        wire variants / aberrant products into it (``loss_of_function``,
+        ``aberrant_product``, ``disease_progression`` edges). If False, no
+        sink is added: a loss-of-function variant is a dead end, aberrant
+        products stay where the disease reaction puts them, and the disease
+        label / OMIM IDs / effect are stored on each ``[MUT]`` node instead.
+        Use False when a model should learn propagation rather than
+        "variant → disease" shortcuts.
+    reaction_info :
+        Optional ``{stable ID: {"schema_class", "normal_reaction", …}}`` from
+        ``reactome_graphs.variants.fetch_reaction_info``. When given, a
+        variant's effect in a reaction comes from Reactome's FailedReaction
+        class rather than "no right-side products", and the normal reactions
+        it disrupts are recorded.
+    release_dates :
+        Optional ``{stable ID: 'YYYY-MM-DD'}`` (``reactome_graphs.release``);
+        each ``[MUT]`` node gets ``first_release``, the earliest release of
+        its disease reactions.
+
+    Every ``[MUT]`` node is a typed variant (``type="mutant_variant"``) with
+    ``variants`` (parsed protein changes: uniprot, position, ref, alt, kind,
+    label), ``cosmic`` / ``clinvar`` IDs, and per disease reaction
+    ``disease_reactions`` (stable IDs), ``effects`` ({stable ID:
+    loss_of_function | gain_of_function}) and ``normal_reactions``.
     """
 
     def __init__(
@@ -222,14 +249,20 @@ class DiseaseOverlay:
         attach_unanchored_to_roots: bool = False,
         expand_mutant_variants: bool = True,
         decompose_complex_fallback: bool = True,
+        phenotype_sink: bool = True,
+        reaction_info: typing.Optional[dict] = None,
+        release_dates: typing.Optional[dict] = None,
     ):
         self._cls = parser_cls
+        self.reaction_info = reaction_info or {}
+        self.release_dates = release_dates or {}
         self._hp = healthy_parser
         self.logger = logger
         self.fuzzy_name_match = fuzzy_name_match
         self.attach_unanchored = attach_unanchored_to_roots
         self.expand_variants = expand_mutant_variants
         self.decompose_complex_fallback = decompose_complex_fallback
+        self.phenotype_sink = phenotype_sink
 
         self._healthy_id_to_label: dict[str, str] = {}
         self._healthy_name_to_label: dict[str, list[str]] = {}
@@ -263,6 +296,9 @@ class DiseaseOverlay:
         )
         dp.parse_biopax3_file(disease_biopax_file)
         self._dp = dp
+        from ..variants import extract_variant_entities
+
+        self._variant_entities = extract_variant_entities(dp)
 
         # Pre-compute the set of ModificationFeature IDs for variant detection
         self._mod_feature_ids = self._build_mod_feature_ids(dp)
@@ -284,7 +320,7 @@ class DiseaseOverlay:
         # ── Sort by disease file's own PathwayStep ordering ───────────────
         rxn_to_step_key = self._build_rxn_step_order(dp)
         disease_reactions.sort(
-            key=lambda dr: rxn_to_step_key.get(dr.reaction_id, ("~", 10**9))
+            key=lambda dr: rxn_to_step_key.get(dr.reaction_id, (10**9,))
         )
 
         anchored: list[DiseaseReaction] = []
@@ -305,10 +341,12 @@ class DiseaseOverlay:
                     continue
 
             t = base_time + 1 + rank
-            disease_node_label = self._make_disease_node_label(dr)
+            disease_node_label = (
+                self._make_disease_node_label(dr) if self.phenotype_sink else ""
+            )
             dr.disease_node = disease_node_label
 
-            if disease_node_label not in G:
+            if self.phenotype_sink and disease_node_label not in G:
                 G.add_node(
                     disease_node_label,
                     type="disease_phenotype",
@@ -324,9 +362,11 @@ class DiseaseOverlay:
                 disease_nodes.append(disease_node_label)
 
             # ── Build mutant-variant nodes ────────────────────────────────
+            mut_entities: dict[str, str] = {}  # [MUT] label -> disease-file entity ID
             if self.expand_variants and dr.mutant_variants:
                 mut_labels = []
                 for mv in dr.mutant_variants:
+                    mut_entities[f"[MUT] {mv.display_name}"] = mv.entity_id
                     lbl = f"[MUT] {mv.display_name}"
                     if lbl not in G:
                         G.add_node(
@@ -354,6 +394,21 @@ class DiseaseOverlay:
                     )
                 mut_labels = [agg]
 
+            for ml in mut_labels:
+                self._annotate_variant(G.nodes[ml], dr, mut_entities.get(ml))
+
+            if not self.phenotype_sink:
+                # Disease context lives on the variant, not on a sink node.
+                effect = (
+                    "loss_of_function" if dr.is_loss_of_function else "aberrant"
+                )
+                for ml in mut_labels:
+                    G.nodes[ml].update(
+                        disease_label=dr.disease_label,
+                        disease_omim_ids=dr.omim_ids,
+                        effect=effect,
+                    )
+
             # ── Resolve right-side products ───────────────────────────────
             right_labels = self._resolve_entity_labels(dr.right_ids)
 
@@ -371,13 +426,14 @@ class DiseaseOverlay:
                             omim_ids=dr.omim_ids,
                             confidence="reactome_curated",
                         )
-                    G.add_edge(
-                        ml,
-                        disease_node_label,
-                        type="loss_of_function",
-                        time=t + 1,
-                        reaction=dr.reaction_id,
-                    )
+                    if self.phenotype_sink:
+                        G.add_edge(
+                            ml,
+                            disease_node_label,
+                            type="loss_of_function",
+                            time=t + 1,
+                            reaction=dr.reaction_id,
+                        )
             else:
                 # ── GoF / aberrant: cartesian product (variant × branch × right) ──
 
@@ -417,22 +473,24 @@ class DiseaseOverlay:
                             time=t,
                             reaction=dr.reaction_id,
                         )
-                    G.add_edge(
-                        ml,
-                        disease_node_label,
-                        type="aberrant_product",
-                        time=t + 1,
-                        reaction=dr.reaction_id,
-                    )
+                    if self.phenotype_sink:
+                        G.add_edge(
+                            ml,
+                            disease_node_label,
+                            type="aberrant_product",
+                            time=t + 1,
+                            reaction=dr.reaction_id,
+                        )
 
                 # disease_progression: right products → disease phenotype
-                for r_lbl in right_labels:
-                    G.add_edge(
-                        r_lbl,
-                        disease_node_label,
-                        type="disease_progression",
-                        time=t + 2,
-                    )
+                if self.phenotype_sink:
+                    for r_lbl in right_labels:
+                        G.add_edge(
+                            r_lbl,
+                            disease_node_label,
+                            type="disease_progression",
+                            time=t + 2,
+                        )
 
             dr.branch_nodes = branch_nodes
             anchored.append(dr)
@@ -462,6 +520,36 @@ class DiseaseOverlay:
     # ------------------------------------------------------------------
     # Reaction collection — uses dp's already-populated stores
     # ------------------------------------------------------------------
+
+    def _effect(self, dr: "DiseaseReaction") -> str:
+        info = self.reaction_info.get(dr.stable_id)
+        if info and info.get("schema_class"):
+            return "loss_of_function" if info["schema_class"] == "FailedReaction" else "gain_of_function"
+        return "loss_of_function" if dr.is_loss_of_function else "gain_of_function"
+
+    def _annotate_variant(self, node: dict, dr: "DiseaseReaction", entity_id: typing.Optional[str]) -> None:
+        """Typed variant fields on a ``[MUT]`` node (accumulated over its reactions)."""
+        from dataclasses import asdict
+
+        if "variants" not in node:
+            ve = self._variant_entities.get(entity_id) if entity_id else None
+            node["variants"] = [asdict(v) for v in ve.variants] if ve else []
+            node["cosmic"] = ve.cosmic if ve else []
+            node["clinvar"] = ve.clinvar if ve else []
+            rec = _record(self._dp, entity_id) if entity_id else None
+            node["state_key"] = rec.get("state_key") if rec else None
+            node.update(disease_reactions=[], effects={}, normal_reactions=[], first_release=None)
+        sid = dr.stable_id or dr.reaction_id
+        if sid not in node["disease_reactions"]:
+            node["disease_reactions"].append(sid)
+        node["effects"][sid] = self._effect(dr)
+        normal = (self.reaction_info.get(dr.stable_id) or {}).get("normal_reaction")
+        for n in [normal] if isinstance(normal, str) else normal or []:
+            if n and n not in node["normal_reactions"]:
+                node["normal_reactions"].append(n)
+        date = self.release_dates.get(dr.stable_id)
+        if date and (node["first_release"] is None or date < node["first_release"]):
+            node["first_release"] = date
 
     def _collect_all_reactions(
         self,
@@ -1101,8 +1189,8 @@ class DiseaseOverlay:
 
     def _build_rxn_step_order(self, dp) -> dict[str, tuple]:
         """
-        Return {reaction_id → (pathway_id, local_order)} from the disease
-        file's own PathwayStep chain.
+        Return {reaction_id → step sort key} from the disease file's own
+        PathwayStep chain (global nextStep depth, then pathway/local order).
 
         Used to sort disease reactions by their causal position within the
         disease pathway rather than by arbitrary enumeration order.
@@ -1111,9 +1199,8 @@ class DiseaseOverlay:
         for step_id, (step_dets, _) in dp.reactionOrder.items():
             rxn_id = step_dets[0]
             if rxn_id and rxn_id in dp.reactions:
-                step_key = dp.step_order.get(step_id)
-                if step_key is not None:
-                    result[rxn_id] = step_key
+                if step_id in dp.step_order:
+                    result[rxn_id] = dp._step_sort_key(step_id)
         return result
 
     # ------------------------------------------------------------------

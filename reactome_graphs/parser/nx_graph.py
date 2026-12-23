@@ -21,7 +21,10 @@ class _NxGraphMixin:
         filename: str,
         reaction_partners: bool = False,
         include_complexes: bool = True,
+        include_regulation: bool = True,
         logger: typing.Optional[logging.Logger] = None,
+        grafts: typing.Iterable = (),
+        release_dates: typing.Optional[dict] = None,
     ):
         """Parse a BioPAX Level 3 file into a directed NetworkX graph.
 
@@ -40,15 +43,38 @@ class _NxGraphMixin:
                 bidirectional co-membership edges are added between all leaf
                 participants of each complex, and reaction edges reference
                 leaf proteins directly.
+            include_regulation (bool): If True (default), add ``regulation``
+                edges from bp:Control controllers (positive/negative
+                regulators) to the reaction's left-side entities, mirroring
+                catalysis. Set False to reproduce pre-Control graphs.
             logger (logging.Logger, optional): Logger instance.
+            grafts: ``reactome_graphs.graft.Graft`` objects (entities and
+                reactions Reactome lacks) applied right after parsing.
+            release_dates: {reaction stable ID: 'YYYY-MM-DD'} (see
+                ``reactome_graphs.release``). Reaction-derived edges get
+                ``release_date`` and nodes ``first_release``.
 
         Returns:
             networkx.DiGraph: Directed graph of biochemical interactions.
+
+        Every node carries ``state_key`` (canonical entity state, see
+        ``entity_states.py``); nodes are labelled ``name [location]``, with
+        modified residues or a stable ID added only where that label would
+        merge distinct states.
+
+        Every reaction-derived edge carries ``event_type`` (phosphorylation,
+        binding, translocation, …; see ``event_types.py``) and
+        ``order_confidence`` (chain / linked / unlinked: whether its ``time``
+        reflects curated nextStep order or is an arbitrary tie-break; see
+        ``order_quality.py``). The full
+        per-reaction classification is on ``self.reaction_events``.
 
         Edge types
         ----------
         reaction          left entity → right entity          directed
         catalysis         catalyst → left entity              directed
+        regulation        regulator → left entity             directed
+                          (control_type ACTIVATION / INHIBITION)
         left_reactant     left ↔ left co-reactant             bidirectional
         right_product     right ↔ right co-product            bidirectional
         translocation     left location → right location      directed
@@ -61,6 +87,12 @@ class _NxGraphMixin:
 
         self._log("info", f"Building NetworkX graph from BioPAX file: {filename}")
         self.parse_biopax3_file(filename)
+        for graft in grafts:
+            graft.apply(self)
+        if release_dates is not None:
+            from ..release import annotate_release_dates
+
+            annotate_release_dates(self, release_dates)
 
         # Reset caches for this parse
         self._label_cache = {}
@@ -74,14 +106,12 @@ class _NxGraphMixin:
         # ------------------------------------------------------------------
         # Pass 1: reactions that appear inside a PathwayStep
         # ------------------------------------------------------------------
-        # Sort by (pathway_id, local_order) so traversal within a pathway is
-        # meaningful; ordering across sibling pathways is arbitrary but
-        # deterministic. global_rank gives every edge a monotonic int for
-        # time-series plots.
+        # Sort by global nextStep depth so global_rank respects every
+        # nextStep link, including those crossing sub-pathways. global_rank
+        # gives every edge a monotonic int for time-series plots.
         order_items = sorted(
             self.reactionOrder.items(),
-            key=lambda kv: self.step_order.get(kv[0], ("~", 10**9)),
-            # "~" sorts after real pathway IDs; unclaimed steps land at the end
+            key=lambda kv: self._step_sort_key(kv[0]),
         )
         iterator = (
             tqdm(order_items, desc="Building graph", disable=not TQDM_AVAILABLE)
@@ -90,6 +120,7 @@ class _NxGraphMixin:
         )
 
         global_rank = 0
+        rank_reaction: dict = {}  # global_rank -> reaction ID
         stepped_reactions: set = set()
         for step_id, step_dets in iterator:
             reaction_id = step_dets[0][0]
@@ -106,7 +137,9 @@ class _NxGraphMixin:
                 complex_first_step,
                 reaction_partners,
                 include_complexes,
+                include_regulation,
             )
+            rank_reaction[global_rank] = reaction_id
             global_rank += 1
 
         # ------------------------------------------------------------------
@@ -124,7 +157,9 @@ class _NxGraphMixin:
                 complex_first_step,
                 reaction_partners,
                 include_complexes,
+                include_regulation,
             )
+            rank_reaction[global_rank] = reaction_id
             global_rank += 1
             unstep_count += 1
 
@@ -156,6 +191,7 @@ class _NxGraphMixin:
 
         self._log("debug", "Annotating node types...")
         self._annotate_nodes(G)
+        self._annotate_reaction_edges(G, rank_reaction)
 
         self._log("info", "Graph construction complete")
         self._debug_cfs = complex_first_step
@@ -174,6 +210,7 @@ class _NxGraphMixin:
         complex_first_step: dict,
         reaction_partners: bool,
         include_complexes: bool,
+        include_regulation: bool = True,
     ) -> None:
         """..."""
         left_entities, right_entities, reaction_type = self.reactions[reaction_id]
@@ -183,6 +220,11 @@ class _NxGraphMixin:
 
         # Unpack once; every edge below uses these three.
         step_pathway, local_order = step_key if step_key else (None, None)
+        event_type = self.reaction_events.get(reaction_id, {}).get("event_type")
+        # How far this reaction's time/rank can be trusted: chain / linked / unlinked
+        order_confidence = self.reaction_order_confidence.get(reaction_id, "unlinked")
+        # Left-side labels that regulation edges point at (same as catalysis)
+        regulation_targets: list[str] = []
 
         # Record first step each complex appears in
         for entity_id in itertools.chain(left_entities, right_entities):
@@ -217,12 +259,15 @@ class _NxGraphMixin:
 
                     G.add_node(left_label)
                     G.add_node(right_label)
+                    regulation_targets.append(left_label)
                     G.add_edge(
                         left_label,
                         right_label,
                         time=global_rank,
                         local_order=local_order,
                         pathway=pathway_name,
+                        event_type=event_type,
+                        order_confidence=order_confidence,
                         type="translocation",
                     )
                     for cat_id in expanded_catalysts:
@@ -238,6 +283,8 @@ class _NxGraphMixin:
                                     local_order=local_order,
                                     catalysis_type=catalysis_exists["controlType"],
                                     pathway=pathway_name,
+                                    event_type=event_type,
+                                    order_confidence=order_confidence,
                                 )
 
         # ------------------------------------------------------------------
@@ -251,6 +298,7 @@ class _NxGraphMixin:
                 if not left_label:
                     continue
                 G.add_node(left_label)
+                regulation_targets.append(left_label)
                 for right in flat_right:
                     right_label = self._make_label_for_id(right)
                     if not right_label:
@@ -263,6 +311,8 @@ class _NxGraphMixin:
                         local_order=local_order,
                         type="expression",
                         pathway=pathway_name,
+                        event_type=event_type,
+                        order_confidence=order_confidence,
                     )
 
         # ------------------------------------------------------------------
@@ -285,6 +335,8 @@ class _NxGraphMixin:
                 if lbl:
                     G.add_node(lbl)
                     left_resolved.append((lbl, eid))
+
+            regulation_targets.extend(lbl for lbl, _ in left_resolved)
 
             right_resolved: list[tuple[str, str]] = []
             for eid in right_entities:
@@ -310,6 +362,8 @@ class _NxGraphMixin:
                             type="catalysis",
                             catalysis_type=catalysis_exists["controlType"],
                             pathway=pathway_name,
+                            event_type=event_type,
+                            order_confidence=order_confidence,
                         )
                     for right_label, _ in right_resolved:
                         G.add_edge(
@@ -319,6 +373,8 @@ class _NxGraphMixin:
                             local_order=local_order,
                             type="reaction",
                             pathway=pathway_name,
+                            event_type=event_type,
+                            order_confidence=order_confidence,
                         )
 
             # ------------------------------------------------------------------
@@ -359,6 +415,8 @@ class _NxGraphMixin:
                             local_order=local_order,
                             type="left_reactant",
                             pathway=pathway_name,
+                            event_type=event_type,
+                            order_confidence=order_confidence,
                         )
                         G.add_edge(
                             l2,
@@ -367,6 +425,8 @@ class _NxGraphMixin:
                             local_order=local_order,
                             type="left_reactant",
                             pathway=pathway_name,
+                            event_type=event_type,
+                            order_confidence=order_confidence,
                         )
 
                 for i, r1 in enumerate(right_labels):
@@ -380,6 +440,8 @@ class _NxGraphMixin:
                             local_order=local_order,
                             type="right_product",
                             pathway=pathway_name,
+                            event_type=event_type,
+                            order_confidence=order_confidence,
                         )
                         G.add_edge(
                             r2,
@@ -388,7 +450,58 @@ class _NxGraphMixin:
                             local_order=local_order,
                             type="right_product",
                             pathway=pathway_name,
+                            event_type=event_type,
+                            order_confidence=order_confidence,
                         )
+
+        if include_regulation:
+            self._add_regulation_edges(
+                G,
+                reaction_id,
+                regulation_targets,
+                global_rank,
+                local_order,
+                pathway_name,
+                event_type,
+                order_confidence,
+            )
+
+    def _add_regulation_edges(
+        self,
+        G: nx.DiGraph,
+        reaction_id: str,
+        targets: list,
+        global_rank: int,
+        local_order,
+        pathway_name,
+        event_type,
+        order_confidence,
+    ) -> None:
+        """Edges regulator → each left-side entity for every bp:Control.
+
+        Existing edges are never overwritten, so a regulator that is also a
+        reactant/catalyst keeps its original edge type.
+        """
+        for control in self.control_dets.get(reaction_id, ()):
+            for ctrl_id in self._expand_single_entity(control["controller"]):
+                ctrl_label = self._make_label_for_id(ctrl_id)
+                if not ctrl_label:
+                    continue
+                G.add_node(ctrl_label)
+                for target in dict.fromkeys(targets):
+                    if target == ctrl_label or G.has_edge(ctrl_label, target):
+                        continue
+                    G.add_edge(
+                        ctrl_label,
+                        target,
+                        time=global_rank,
+                        local_order=local_order,
+                        type="regulation",
+                        control_type=control["controlType"],
+                        pathway=pathway_name,
+                        event_type=event_type,
+                        order_confidence=order_confidence,
+                    )
 
     # -------------------------------------------------------------------------
     # Post-construction cleanup
@@ -755,6 +868,22 @@ class _NxGraphMixin:
             else:
                 G.nodes[node]["type"] = "other"
 
+    _REACTION_EDGE_TYPES = frozenset({"reaction", "catalysis", "regulation", "left_reactant",
+                                      "right_product", "translocation", "expression"})
+
+    def _annotate_reaction_edges(self, G: nx.DiGraph, rank_reaction: dict) -> None:
+        """Reaction-derived edges get the reaction's ``stable_id`` (and
+        ``release_date`` when known). An edge shared by several reactions keeps
+        the one whose ``time`` it carries."""
+        for _, _, d in G.edges(data=True):
+            rid = rank_reaction.get(d.get("time"))
+            if rid is None or d.get("type") not in self._REACTION_EDGE_TYPES:
+                continue
+            meta = self.reaction_meta.get(rid, {})
+            d["stable_id"] = meta.get("stable_id") or rid
+            if "release_date" in meta:
+                d["release_date"] = meta["release_date"]
+
     # -------------------------------------------------------------------------
     # Catalyst expansion
     # -------------------------------------------------------------------------
@@ -834,7 +963,11 @@ class _NxGraphMixin:
     # -------------------------------------------------------------------------
 
     def _make_label(self, name: str, entity_data: dict) -> str:
-        """Make a unique node label, appending cellular location if present."""
+        """Node label: ``name [location]``, disambiguated by entity state at
+        parse time (see ``entity_states.py``) when that is shared by distinct
+        entities."""
+        if entity_data.get("label"):
+            return entity_data["label"]
         location = entity_data.get("cellularLocation")
         prefix = "[OR] " if entity_data.get("members") else ""
         if location and isinstance(location, dict):

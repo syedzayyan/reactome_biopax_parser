@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+#
+# Re-fetch every external source under data/, which is gitignored.
+#
+# Each source is one function, named after the directory it fills, so a single
+# source can be refreshed without the rest:
+#
+#   scripts/download_data.sh                 # everything scriptable
+#   scripts/download_data.sh uniprot gtopdb  # just those two
+#   scripts/download_data.sh --list          # what is available
+#
+# Licences, record counts and per-source provenance are in paper_files/database.md
+# §1; this script only fetches. Two of the fifteen sources cannot be scripted
+# and are reported at the end:
+#
+#   depmap   the portal is behind a Cloudflare challenge, so the download
+#            index has to be saved from a browser (see the depmap function)
+#   tabula   optional alternative to HPA, a large h5ad chosen by hand
+#
+# COSMIC's Cancer Gene Census and OncoKB are deliberately absent: both are
+# licence-gated behind a personal account, and Badonyi (source 9) covers the
+# same ground under CC BY.
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+UA="reactome-graphs/0.1"
+get() { curl -sSL --fail --retry 3 --retry-delay 2 -A "$UA" "$@"; }
+say() { printf '\n==> %s\n' "$*"; }
+
+
+biopax3() {
+    say "Reactome BioPAX3 (source 1) -- ~330 MB zipped, one .owl per species"
+    mkdir -p data/biopax3
+    # reactome_graphs.sources pulls per-pathway exports on demand and falls back
+    # to this bulk file, so fetching it up front is what makes a cold parse work
+    # offline. It is cached, not unpacked: resolve_source extracts subtrees.
+    get -o data/biopax3/biopax.zip https://reactome.org/download/current/biopax.zip
+    get -o data/ReactomePathways.txt https://reactome.org/download/current/ReactomePathways.txt
+}
+
+reaction_info() {
+    say "Reactome Content Service (sources 2, 11) -- FailedReaction, Disease Ontology"
+    # Refreshes the existing cache in place; entries missing a key are refetched,
+    # so an older cache self-heals rather than needing deletion. ~62 s for 2,537
+    # ids over 127 batched POSTs.
+    PYTHONPATH=. python -c "
+import json, pathlib
+from reactome_graphs.variants import fetch_reaction_info
+p = pathlib.Path('data/reactome_reaction_info.json')
+ids = list(json.loads(p.read_text())) if p.exists() else []
+if not ids:
+    raise SystemExit('no cache to refresh: parse the corpus first, then rerun')
+fetch_reaction_info(ids, cache_path=str(p))
+print(f'refreshed {len(ids)} reactions')
+"
+}
+
+hpa() {
+    say "Human Protein Atlas (source 3) -- nTPM per gene per cell line"
+    mkdir -p data/hpa
+    get -o data/hpa/rna_celline.tsv.zip \
+        https://www.proteinatlas.org/download/tsv/rna_celline.tsv.zip
+    # The full table is ~20k genes x 1,206 lines; everything downstream reads
+    # the cascade-gene subset, so build it here rather than in each consumer.
+    PYTHONPATH=. python -c "
+import pickle, pandas as pd
+genes = {d['gene'] for C in pickle.load(open('data/cascades/cascades.pkl','rb'))
+         for _, d in C.nodes(data=True) if d.get('gene')}
+df = pd.read_csv('data/hpa/rna_celline.tsv.zip', sep='\t',
+                 usecols=['Gene name', 'Cell line', 'nTPM'])
+out = df[df['Gene name'].isin(genes)]
+out.to_csv('data/hpa/rna_celline_cascade_genes.tsv', sep='\t', index=False)
+print(f'{len(out):,} rows over {out[\"Cell line\"].nunique()} cell lines')
+" || echo "   (needs data/cascades/cascades.pkl -- run the corpus parse first)"
+}
+
+gtopdb() {
+    say "Guide to Pharmacology (source 4) -- interactions and ligands"
+    mkdir -p data/gtopdb
+    for f in interactions.csv ligands.csv; do
+        get -o "data/gtopdb/$f" "https://www.guidetopharmacology.org/DATA/$f"
+    done
+    # Both files carry a version banner on line 1, so the real header is line 2.
+    # rl/drugs.py passes skiprows=1 for exactly this reason.
+}
+
+chembl() {
+    say "ChEMBL (source 5) -- binding activities for the drug prior"
+    mkdir -p data/chembl
+    PYTHONPATH=. python -m reactome_graphs.chembl
+}
+
+uniprot() {
+    say "UniProt (source 6) -- ion channels, disease comments, sequences"
+    mkdir -p data/uniprot
+    stream() {
+        local out=$1; shift
+        get --get https://rest.uniprot.org/uniprotkb/stream "$@" \
+            --data-urlencode 'format=tsv' -o "$out"
+    }
+    # the ion-channel gene set (keyword KW-0407, reviewed human): 338 genes
+    stream data/uniprot/human_ion_channels.tsv \
+        --data-urlencode 'query=(keyword:KW-0407) AND (organism_id:9606) AND (reviewed:true)' \
+        --data-urlencode 'fields=accession,gene_primary,protein_name,keyword,cc_subcellular_location'
+    # disease comments. Measured a dead end for mechanism direction -- of 5,350
+    # entries with one, 20 say "loss of function" and 15 "gain of function" --
+    # but kept because it is the denominator that showed it.
+    stream data/uniprot/human_disease.tsv \
+        --data-urlencode 'query=(organism_id:9606) AND (reviewed:true)' \
+        --data-urlencode 'fields=accession,gene_primary,cc_disease'
+}
+
+g2p() {
+    say "Gene2Phenotype (source 7) -- molecular mechanism as a controlled field"
+    mkdir -p data/g2p
+    # These seven are the whole set: every other plausible panel name
+    # (Neurology, Kidney, Immune, Metabolic, Muscle, Mito, Endocrine) 404s.
+    for p in DD Cancer Eye Skin Cardiac Skeletal Ear; do
+        get -o "data/g2p/${p}.csv" \
+            "https://www.ebi.ac.uk/gene2phenotype/api/panel/${p}/download/"
+    done
+}
+
+intogen() {
+    say "IntOGen (source 8) -- per-cohort mode of action, CC0"
+    mkdir -p data/intogen
+    local zip=data/intogen/IntOGen-Drivers-20240920.zip
+    get -o "$zip" 'https://www.intogen.org/download?file=IntOGen-Drivers-20240920.zip'
+    unzip -o -q "$zip" -d data/intogen
+    # ROLE is per (gene, cohort), so rows must be collapsed per gene; 274 of 633
+    # genes are Act in one tumour type and LoF in another, hence the
+    # unconflicted-subset denominator in analysis/mechanism_sources.py.
+}
+
+badonyi() {
+    say "Badonyi & Marsh (source 9) -- curated gene-level LoF / GoF / DN, OSF ah2uc"
+    mkdir -p data/badonyi
+    # Walk the OSF storage listing rather than guessing download ids. Do NOT
+    # add page[size]: the brackets break the request.
+    PYTHONPATH=. python -c "
+import json, urllib.request, pathlib
+want = {'journal.pone.0307312.s003.csv.gz', 'journal.pone.0307312.xlsx',
+        'Supplementary_Data_1.xlsx', 'gof_test_pred.tsv.gz',
+        'natcom_gene_list.tsv.gz', 'README.txt'}
+def fetch(url):
+    r = urllib.request.Request(url, headers={'User-Agent': 'reactome-graphs/0.1'})
+    return json.load(urllib.request.urlopen(r, timeout=60))
+url = 'https://api.osf.io/v2/nodes/ah2uc/files/osfstorage/'
+seen = 0
+while url:
+    page = fetch(url)
+    for item in page['data']:
+        a = item['attributes']
+        if a['kind'] == 'folder':
+            continue
+        name = a['name'].replace(' ', '_')
+        if name not in want:
+            continue
+        dest = pathlib.Path('data/badonyi') / name
+        link = item['links']['download']
+        req = urllib.request.Request(link, headers={'User-Agent': 'reactome-graphs/0.1'})
+        dest.write_bytes(urllib.request.urlopen(req, timeout=300).read())
+        print(f'  {name}')
+        seen += 1
+    url = page['links'].get('next')
+print(f'{seen} files')
+"
+    echo "   note: the evidence column has non-UTF-8 smart quotes -- decode with errors='replace'"
+}
+
+logofunc() {
+    say "LoGoFunc (source 10) -- predicted variant-level GoF / LoF / neutral"
+    mkdir -p data/logofunc
+    get -o data/logofunc/logofunc_clinvar.tsv.gz https://osf.io/wmesg/download
+    echo "   note: PREDICTIONS trained on ClinVar/HGMD -- never ground truth for"
+    echo "   evaluating a model validated on curated Reactome variants (circularity)"
+}
+
+gpcrdb() {
+    say "GPCRdb / GproteinDb (source 14) -- coupling, arrestin, mutational landscape"
+    mkdir -p data/gpcrdb/gprotein data/gpcrdb/mutants
+    local B=https://raw.githubusercontent.com/protwis/gpcrdb_data/master
+    for f in GPCR-G_protein_couplings.xlsx iuphar_coupling_data.csv barcode_data.csv \
+             CGN_lookup.csv gprotein_orthologs.csv g_protein_display_names.yaml; do
+        get -o "data/gpcrdb/gprotein/$f" "$B/g_protein_data/$f"
+    done
+    for f in 170715_lof_exac.csv 180724_disease_mutations_clinvar.csv; do
+        get -o "data/gpcrdb/gprotein/$f" "$B/mutational_landscape/$f"
+    done
+    echo "   the repository asserts NO licence: cite the per-sheet DOIs from the"
+    echo "   workbook's own DOI column, never the repository. Two of the seven"
+    echo "   biosensor sheets carry rows marked Unpublished (22 of 41, 8 of 75)."
+    echo "   The mutational_landscape files are stale by filename date (2017/2018)."
+    # The human receptor list, keyed by UniProt entry name, which is how the
+    # coupling workbook keys receptors (ACM3) against the corpus's genes
+    # (CHRM3) -- results/gpcr_coupling.receptor_genes joins through it.
+    # Walk the twelve leaf class slugs: the parent slug 000 returns empty.
+    # Each class response carries the full sequence of every species, so it is
+    # filtered to human and stripped to the four fields consumers read.
+    PYTHONPATH=. python -c "
+import json, urllib.request, pathlib
+KEEP = ('accession', 'genes', 'receptor_class', 'family')
+def api(path):
+    r = urllib.request.Request('https://gpcrdb.org/services/' + path,
+                               headers={'User-Agent': 'reactome-graphs/0.1'})
+    return json.load(urllib.request.urlopen(r, timeout=300))
+out = {}
+for slug in ['001','002','003','004','005','006','007','008','009','010','011','100']:
+    try:
+        rows = api(f'proteinfamily/proteins/{slug}/')
+    except Exception as e:
+        print(f'  class {slug}: {e}')
+        continue
+    human = [r for r in rows if r['entry_name'].endswith('_human')]
+    out.update({r['entry_name']: {k: r[k] for k in KEEP} for r in human})
+    print(f'  class {slug}: {len(human)} human of {len(rows)}')
+pathlib.Path('data/gpcrdb/human_receptors.json').write_text(json.dumps(out))
+print(f'{len(out)} human receptors')
+" || echo "   (receptor list failed; the gprotein files above are the part that matters)"
+}
+
+hebert() {
+    say "Tennakoon et al. 2021 (source 15) -- tables 8 and 10 via E-utilities"
+    # PMC serves the article and every /table/T*/ page behind a reCAPTCHA to
+    # curl; E-utilities serves the full JATS XML with all ten tables intact.
+    PYTHONPATH=. python -m analysis.hebert_gbg_tables
+}
+
+depmap() {
+    say "DepMap (source 12) -- MANUAL STEP"
+    cat <<'EOF'
+   depmap.org/portal/api/download/files is behind a Cloudflare Turnstile
+   challenge, so this cannot be scripted and no attempt is made to work
+   around it. In a browser:
+
+     1. open https://depmap.org/portal/download
+     2. save the download index as data/depmap/downloads.csv
+     3. rerun: scripts/download_data.sh depmap_files
+
+   The index carries signed Google Storage URLs with an Expires= parameter,
+   so refetch it when they lapse.
+EOF
+}
+
+depmap_files() {
+    say "DepMap files from a saved index"
+    [ -f data/depmap/downloads.csv ] || { depmap; return 1; }
+    PYTHONPATH=. python -c "
+import csv, urllib.request, pathlib
+want = {'CRISPRGeneEffect.csv', 'CRISPRGeneDependency.csv', 'Model.csv'}
+rows = [r for r in csv.DictReader(open('data/depmap/downloads.csv'))
+        if r['filename'] in want]
+rows.sort(key=lambda r: r['release_date'], reverse=True)
+done = set()
+for r in rows:
+    if r['filename'] in done:
+        continue
+    done.add(r['filename'])
+    dest = pathlib.Path('data/depmap') / r['filename']
+    print(f\"  {r['filename']} ({r['release']})\")
+    urllib.request.urlretrieve(r['url'], dest)
+" || echo "   signed URLs may have expired -- save a fresh index and retry"
+}
+
+tabula() {
+    say "Tabula Sapiens (source 13) -- OPTIONAL, MANUAL"
+    echo "   An optional pseudobulk alternative to HPA. Pick an h5ad from"
+    echo "   https://tabula-sapiens.sf.czbiohub.org and point context.pseudobulk at it."
+}
+
+ALL=(biopax3 reaction_info hpa gtopdb chembl uniprot g2p intogen badonyi
+     logofunc gpcrdb hebert)
+MANUAL=(depmap tabula)
+
+if [ "${1:-}" = "--list" ]; then
+    printf 'scriptable: %s\n' "${ALL[*]}"
+    printf 'manual:     %s\n' "${MANUAL[*]}"
+    printf 'also:       depmap_files (after saving the DepMap index by hand)\n'
+    exit 0
+fi
+
+mkdir -p data
+for target in "${@:-${ALL[@]}}"; do
+    if ! declare -F "$target" >/dev/null; then
+        echo "unknown source: $target (try --list)" >&2
+        exit 2
+    fi
+    "$target"
+done
+
+if [ $# -eq 0 ]; then
+    say "Manual sources not fetched"
+    for m in "${MANUAL[@]}"; do "$m"; done
+fi

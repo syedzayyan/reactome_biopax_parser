@@ -1,36 +1,50 @@
+# Downloaded and generated data. Nothing here is committed: every source is
+# re-fetchable with scripts/download_data.sh, and the corpus is rebuilt with
+# `python -m reactome_graphs.cascades`. See docs/database.md for provenance,
+# licences and record counts.
 data/
-.vscode
-.ipynb_checkpoints
 gen_data/
+
+# Personal working notes and paper drafts, not part of the project
+notes
+paper_source/
+paper_files/
+
+# Run output: generated on this laptop or on the HPC, never committed.
+# results/ is the tables the analysis/ scripts write, paper_files/ the
+# write-up and its figures; both are rebuilt by the commands in
+# paper_files/database.md §10. The code that produces them is in analysis/,
+# which is tracked.
+logs/
+results/
+sthn_results/
+comparison/
+
+# Python
 *__pycache__/
-__marimo__
+.venv/
 *reactome_parser.egg*
 reactome_graphs.egg-info/
+build/
+dist/
 lib/
+.pytest_cache/
+tests/output/
 
+# Editors and notebooks
+.vscode
+.ipynb_checkpoints
 *.ipynb
-*.txt
+__marimo__
+.Rproj.user
 
-
-tpnet/
-STHN/
-
-.venv/
-
-tgat/
-modules/
+# Caches
 cache/
 .cache/
 cached_graphs/
+models/
+
+# Loose text dumps and one-off graph exports
+*.txt
 graph.json
 graph_mutant.json
-.Rproj.user
-
-models/
-baselines/rem_proj/
-sthn_results/
-paper_source/
-comparison/
-.pytest_cache/
-build/
-dist/
