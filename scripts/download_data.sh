@@ -36,14 +36,29 @@ biopax3() {
     # count in paper_files/database.md. Every release stays served at
     # /download/<n>/, so a pin is free. Raise it deliberately, and re-measure.
     #   REACTOME_RELEASE=100 scripts/download_data.sh biopax3
+    # The pin reaches the bulk file only: Reactome's per-pathway exporter, which
+    # fetch_biopax tries first, has no release argument and always answers for
+    # the current release.
     local rel=${REACTOME_RELEASE:-99}
-    say "Reactome BioPAX3 (source 1) -- release $rel, ~146 MB zipped, one .owl per species"
+    say "Reactome BioPAX3 (source 1) -- release $rel, the 28 top-level pathway exports"
     mkdir -p data/biopax3
-    # reactome_graphs.sources pulls per-pathway exports on demand and falls back
-    # to this bulk file, so fetching it up front is what makes a cold parse work
-    # offline. It is cached, not unpacked: resolve_source extracts subtrees.
-    get -o data/biopax3/biopax.zip "https://reactome.org/download/$rel/biopax.zip"
     get -o data/ReactomePathways.txt "https://reactome.org/download/$rel/ReactomePathways.txt"
+    # What build_cascades actually reads is data/biopax3/<stId>.xml, ONE PER
+    # TOP-LEVEL PATHWAY, each holding its whole sub-tree -- not biopax.zip. It
+    # opens those paths directly, so a directory holding only the zip makes it
+    # fail immediately on the first missing file. fetch_biopax tries Reactome's
+    # per-pathway exporter and falls back to extracting the subtree from the
+    # species bulk file, downloading that once (~146 MB) if the exporter balks.
+    REACTOME_RELEASE="$rel" PYTHONPATH=. python -c "
+from reactome_graphs.cascades import top_level_pathways, DISEASE
+from reactome_graphs.sources import fetch_biopax
+ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
+       if p['stId'] != DISEASE]
+print(f'{len(ids)} top-level pathways')
+for i, pid in enumerate(ids, 1):
+    path = fetch_biopax(pid, 'data/biopax3')
+    print(f'  [{i}/{len(ids)}] {pid}  {path.stat().st_size >> 10} KB', flush=True)
+"
     echo "$rel" > data/biopax3/RELEASE
     say "release $rel recorded in data/biopax3/RELEASE"
 }

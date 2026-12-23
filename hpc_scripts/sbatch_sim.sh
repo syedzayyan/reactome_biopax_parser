@@ -101,10 +101,27 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
     [ -f data/cascades/cascades.pkl ] || need_corpus=1
 
     if [ "$need_corpus" = 1 ] && [ "$want" = all ]; then
-        if [ ! -f data/biopax3/biopax.zip ]; then
-            echo "no corpus and no data/biopax3/biopax.zip -- fetching it here"
-            scripts/download_data.sh biopax3
-        fi
+        # The parse reads data/biopax3/<stId>.xml, one per top-level pathway.
+        # Fetch them here: the submit host has the network, a compute node may
+        # not, and discovering that inside the job wastes the queue wait.
+        # Prints how many of the top-level exports are missing, or nothing at
+        # all if the check itself fails. Anything but a clean "0" means fetch:
+        # fetching when they are already there is cheap and idempotent, while
+        # skipping when they are absent costs a queue wait and a failed job.
+        n_missing=$(uv run --no-sync python -c "
+from pathlib import Path
+from reactome_graphs.cascades import top_level_pathways, DISEASE
+ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
+       if p['stId'] != DISEASE]
+print(sum(not (Path('data/biopax3')/f'{i}.xml').exists() for i in ids))
+" 2>/dev/null | tail -1)
+        case "$n_missing" in
+            0) echo "all top-level pathway exports already present" ;;
+            ''|*[!0-9]*) echo "cannot tell which exports are present -- fetching to be sure"
+                         scripts/download_data.sh biopax3 ;;
+            *) echo "$n_missing top-level pathway exports missing -- fetching them here"
+               scripts/download_data.sh biopax3 ;;
+        esac
         echo "no data/cascades/cascades.pkl -- the parse goes first, everything waits on it"
 
         # On a clone with neither corpus nor HPA table, `context` cannot be
@@ -191,6 +208,20 @@ corpus)
     mkdir -p data/cascades
     rel=$(cat data/biopax3/RELEASE 2>/dev/null || echo "unrecorded")
     echo "parsing Reactome release $rel from data/biopax3"
+    # Fail here rather than 28 pathways in: the parse opens these paths directly
+    # and a compute node may have no network to fetch a missing one.
+    uv run --no-sync python -c "
+import sys
+from pathlib import Path
+from reactome_graphs.cascades import top_level_pathways, DISEASE
+ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
+       if p['stId'] != DISEASE]
+missing = [i for i in ids if not (Path('data/biopax3')/f'{i}.xml').exists()]
+if missing:
+    sys.exit(f'{len(missing)} of {len(ids)} pathway exports missing, e.g. {missing[:3]}.\\n'
+             'Fetch them on the submit host:  scripts/download_data.sh biopax3')
+print(f'all {len(ids)} pathway exports present')
+"
     uv run --no-sync python -m reactome_graphs.cascades data/biopax3 --out data/cascades
     # The HPA cell-line table is a subset keyed on the cascade genes, so it can
     # only be built once the parse above exists. Needed by the `context` class.

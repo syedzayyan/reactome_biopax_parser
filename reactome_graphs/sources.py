@@ -25,6 +25,7 @@ A stable ID is looked up in ``cache_dir`` first. If it isn't cached:
 
 from __future__ import annotations
 
+import os
 import io
 import re
 import shutil
@@ -42,7 +43,13 @@ _RES = f"{{{RDF}}}resource"
 
 EXPORTER_URL = "https://reactome.org/ReactomeRESTfulAPI/RESTfulWS/biopaxExporter/Level3/{db_id}"
 CONTENT_QUERY_URL = "https://reactome.org/ContentService/data/query/{stable_id}"
-BULK_URL = "https://reactome.org/download/current/biopax.zip"
+# Every past release stays served at /download/<n>/, and "current" moves each
+# quarter. REACTOME_RELEASE pins the bulk file so a rebuild is reproducible;
+# unset, it follows current as before. Note this pins the *bulk* path only --
+# the per-pathway exporter tried first in fetch_biopax has no release argument
+# and always answers for the current one.
+BULK_URL = "https://reactome.org/download/{}/biopax.zip".format(
+    os.environ.get("REACTOME_RELEASE", "current"))
 DEFAULT_CACHE = Path("data/biopax3")
 _HEADERS = {"User-Agent": "reactome-graphs"}
 
