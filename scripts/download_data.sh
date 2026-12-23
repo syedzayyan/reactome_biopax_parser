@@ -62,12 +62,16 @@ biopax3() {
     # fail immediately on the first missing file. fetch_biopax tries Reactome's
     # per-pathway exporter and falls back to extracting the subtree from the
     # species bulk file, downloading that once (~146 MB) if the exporter balks.
+    # The Disease pathway is fetched too, though the normal parse excludes it:
+    # reactome_graphs.disease_corpus overlays it afterwards to build
+    # cascades_disease.pkl, which is what carries the variant_of edges.
     REACTOME_RELEASE="$rel" PYTHONPATH=. "${PY[@]}" -c "
 from reactome_graphs.cascades import top_level_pathways, DISEASE
 from reactome_graphs.sources import fetch_biopax
-ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')
-       if p['stId'] != DISEASE]
-print(f'{len(ids)} top-level pathways')
+ids = [p['stId'] for p in top_level_pathways('data/top_level_pathways.json')]
+if DISEASE not in ids:
+    ids.append(DISEASE)
+print(f'{len(ids)} pathways (28 top-level plus Disease)')
 for i, pid in enumerate(ids, 1):
     path = fetch_biopax(pid, 'data/biopax3')
     print(f'  [{i}/{len(ids)}] {pid}  {path.stat().st_size >> 10} KB', flush=True)

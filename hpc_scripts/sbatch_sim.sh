@@ -223,6 +223,20 @@ if missing:
 print(f'all {len(ids)} pathway exports present')
 "
     uv run --no-sync python -m reactome_graphs.cascades data/biopax3 --out data/cascades
+
+    # cascades.pkl alone is not the whole corpus: the `gof` class reads
+    # variant_of edges, which only exist once the Disease pathway is overlaid.
+    # The parse above excludes Disease deliberately, so this second pass builds
+    # cascades_disease.pkl from its output. Without it the dataset stage would
+    # fail on load_disease, after this job had already succeeded.
+    case " $KINDS " in *" gof "*)
+        echo "overlaying the Disease pathway"
+        if [ ! -f data/reactome_reaction_info.json ]; then
+            echo "  no reaction-info cache; it will be fetched, which needs network"
+        fi
+        uv run --no-sync python -m reactome_graphs.disease_corpus
+        ;;
+    esac
     # The HPA cell-line table is a subset keyed on the cascade genes, so it can
     # only be built once the parse above exists. Needed by the `context` class.
     case " $KINDS " in *" context "*)
