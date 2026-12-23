@@ -1,7 +1,15 @@
 # Downloaded and generated data. Nothing here is committed: every source is
 # re-fetchable with scripts/download_data.sh, and the corpus is rebuilt with
-# `python -m reactome_graphs.cascades`. See docs/database.md for provenance,
-# licences and record counts.
+# `python -m reactome_graphs.cascades`. See paper_files/database.md for
+# provenance, licences and record counts.
+#
+# One source is NOT re-fetchable: Guide to Pharmacology moved every download
+# behind an authenticated endpoint needing a GTP-API-Key header on 2026-11-20,
+# and the old /DATA/*.csv paths answer 401. data/gtopdb/{interactions,ligands}.csv
+# are needed by the inhibit and agonise classes and exist only as local copies
+# (2026.3.1, published 2026-10-12). They are not committed, so they must be
+# copied by hand to any new machine -- scripts/stage_data.sh gtopdb does it.
+# Losing them means losing those two perturbation classes.
 data/
 gen_data/
 
@@ -48,3 +56,5 @@ models/
 *.txt
 graph.json
 graph_mutant.json
+data/gtopdb/ligands.csv
+data/gtopdb/interactions.csv

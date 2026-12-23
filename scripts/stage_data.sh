@@ -4,13 +4,18 @@
 #   scripts/stage_data.sh user@cluster:/path/to/reactome
 #   scripts/stage_data.sh --context user@cluster:/path/to/reactome   # + HPA
 #
-# sim/ reads three files and no others. The pickles are 28 MB together, so
-# sending them beats rebuilding on the cluster -- the parse needs data/biopax3,
-# which is 2.1 GB, to arrive at the same 28 MB.
+# sim/ reads these files and no others. They are 42 MB together, so sending them
+# beats rebuilding on the cluster -- the parse needs data/biopax3, which is
+# 2.1 GB, to arrive at the same pickles, and GtoPdb can no longer be fetched.
 #
 #   data/cascades/cascades.pkl                  19 MB   always
 #   data/cascades/cascades_disease.pkl         8.5 MB   the `gof` class
+#   data/gtopdb/interactions.csv, ligands.csv   14 MB   inhibit and agonise
 #   data/hpa/rna_celline_cascade_genes.tsv     167 MB   the `context` class only
+#
+# GtoPdb MUST travel this way. Those two files are not in git and can no longer
+# be downloaded -- GtoPdb has required a GTP-API-Key header since 2026-11-20 --
+# so a new machine gets them from a machine that already has them, or not at all.
 #
 # The HPA table is six times the rest put together and is needed only for
 # `context`, so it is opt-in. Without --context, run the array with
@@ -22,16 +27,50 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 want_context=0
-[ "${1:-}" = "--context" ] && { want_context=1; shift; }
+groups=""
+dest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --context)             want_context=1 ;;
+        corpus|gtopdb|hpa)     groups="$groups $1" ;;
+        -h|--help)             sed -n '2,30p' "$0"; exit 0 ;;
+        *)                     dest="$1" ;;
+    esac
+    shift
+done
 
-dest=${1:-}
 if [ -z "$dest" ]; then
-    echo "usage: scripts/stage_data.sh [--context] user@host:/path/to/repo" >&2
+    cat >&2 <<'EOF'
+usage: scripts/stage_data.sh [groups] [--context] user@host:/path/to/repo
+
+groups: corpus  the two cascade pickles
+        gtopdb  interactions.csv and ligands.csv
+        hpa     the cell-line table (same as --context)
+        none given: corpus and gtopdb
+
+Naming a group matters when the far end built its own corpus: sending
+cascades.pkl would replace it, and a cascades_disease.pkl built from a
+different release would no longer line up with it. To send only the drug
+tables, say so:
+
+  scripts/stage_data.sh gtopdb user@host:/path/to/repo
+EOF
     exit 2
 fi
 
-files=(data/cascades/cascades.pkl data/cascades/cascades_disease.pkl)
-[ "$want_context" = 1 ] && files+=(data/hpa/rna_celline_cascade_genes.tsv)
+[ "$want_context" = 1 ] && groups="$groups hpa"
+[ -n "$groups" ] || groups="corpus gtopdb"
+
+files=()
+for g in $groups; do
+    case "$g" in
+        corpus) files+=(data/cascades/cascades.pkl data/cascades/cascades_disease.pkl) ;;
+        gtopdb) files+=(data/gtopdb/interactions.csv data/gtopdb/ligands.csv) ;;
+        hpa)    files+=(data/hpa/rna_celline_cascade_genes.tsv) ;;
+    esac
+done
+# De-duplicate: --context and an explicit hpa both name the same file.
+files=($(printf '%s\n' "${files[@]}" | sort -u))
 
 missing=0
 for f in "${files[@]}"; do

@@ -28,6 +28,33 @@ UA="reactome-graphs/0.1"
 get() { curl -sSL --fail --retry 3 --retry-delay 2 -A "$UA" "$@"; }
 say() { printf '\n==> %s\n' "$*"; }
 
+# `curl --fail` is not enough on its own. With -L a 401 or 403 that redirects to
+# a login page ends in a 200 carrying HTML, so curl reports success and the HTML
+# is written under the name of the data file. GtoPdb did exactly this: an 8.8 KB
+# "GtoPdb Login" page arrived as interactions.csv and surfaced much later as a
+# pandas tokenizing error deep inside a job. Check what landed, not the exit code.
+#   not_html <file> [...]
+not_html() {
+    local f
+    for f in "$@"; do
+        [ -f "$f" ] || { echo "$f was not written" >&2; return 1; }
+        case "$(head -c 512 "$f" | tr 'A-Z' 'a-z')" in
+            *'<!doctype html'*|*'<html'*)
+                cat >&2 <<EOF
+$f is an HTML page, not data ($(wc -c <"$f" | tr -d ' ') bytes). The server
+answered with a login or error page and curl followed a redirect to it, so the
+download looked like it worked. The file has been removed rather than left to
+fail later as a parse error.
+EOF
+                head -c 200 "$f" | tr -d '\000' | sed 's/^/  | /' >&2
+                echo >&2
+                rm -f "$f"
+                return 1 ;;
+        esac
+    done
+    return 0
+}
+
 # Several sources are subsetted or joined in Python against the parsed corpus,
 # so this script needs the project's dependencies. A bare `python` is whatever
 # happens to be on PATH -- on a cluster login node that is a system interpreter
@@ -117,11 +144,34 @@ print(f'{len(out):,} rows over {out[\"Cell line\"].nunique()} cell lines')
 }
 
 gtopdb() {
-    say "Guide to Pharmacology (source 4) -- interactions and ligands"
+    say "Guide to Pharmacology (source 4) -- NOT fetchable since 2026-11-20"
+    # Not in git and not downloadable: since 2026-11-20 GtoPdb requires a
+    # GTP-API-Key header on every download and the old /DATA/ paths answer 401,
+    # so this target cannot run unattended. Kept for the day a key exists:
+    #   curl -H "GTP-API-Key: $KEY" -O \
+    #     "https://www.guidetopharmacology.org/gtopdb-downloads?file=ligands.csv"
+    # (?file=interactions.csv is implied by the published examples but unverified.)
+    if [ -s data/gtopdb/interactions.csv ] && [ -s data/gtopdb/ligands.csv ]; then
+        say "already present -- nothing to do (not fetchable; copy from another machine)"
+        return 0
+    fi
     mkdir -p data/gtopdb
     for f in interactions.csv ligands.csv; do
-        get -o "data/gtopdb/$f" "https://www.guidetopharmacology.org/DATA/$f"
+        get -o "data/gtopdb/$f" "https://www.guidetopharmacology.org/DATA/$f" || true
     done
+    # As of 2026-12-23 these paths answer 401 and redirect to a login page, so
+    # what arrives is HTML. Catch it here instead of in a job hours later.
+    if ! not_html data/gtopdb/interactions.csv data/gtopdb/ligands.csv; then
+        cat >&2 <<'EOF'
+Guide to Pharmacology did not serve the bulk files. /DATA/ now answers 401 and
+redirects to a login page, so these may have moved or gone behind registration.
+Check https://www.guidetopharmacology.org/download.jsp for the current path.
+
+The inhibit and agonise classes need them. To run without those two classes:
+  KINDS="ko gof context" bash hpc_scripts/sbatch_sim.sh
+EOF
+        return 1
+    fi
     # Both files carry a version banner on line 1, so the real header is line 2.
     # rl/drugs.py passes skiprows=1 for exactly this reason.
 }

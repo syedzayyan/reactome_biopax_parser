@@ -124,6 +124,11 @@ EOF
     # be built on a bare clone, so the parse is submitted alone and the rest
     # waits for a second run of this script.
     #
+    # The GtoPdb files CANNOT be fetched: since 2026-11-20 every GtoPdb download
+    # needs a GTP-API-Key header, and they are not committed either. They have to
+    # be copied from a machine that has them (scripts/stage_data.sh gtopdb), so
+    # the command below will fail and say so rather than silently fix anything.
+    #
     # Not listed, deliberately: data/chembl/activities.csv is read by
     # rl/link_prior.py, not by any sim stage, and data/top_level_pathways.json
     # and data/reactome_reaction_info.json are caches their callers refetch.
