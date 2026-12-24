@@ -88,6 +88,13 @@ if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
         # rather than cores; the defaults at the top of this file are sized for
         # training instead.
         [ "$stage" = corpus ] && args+=(--time 08:00:00 --cpus-per-task 2 --mem 96G)
+    # Training cost scales with message-passing depth, and the header's 12 h was
+    # sized on the shallow configurations. In the first full batch every task at
+    # depth 8 or 16 was cancelled at the time limit -- 26 of 63 -- while depth 2
+    # and 4 all finished comfortably. recurrent:16 had reached only epoch 12-15
+    # of 30 after 12 h, so 30 epochs needs roughly 30 h; 48 h leaves headroom on
+    # a busier node. Raise TRAIN_TIME if the grid gains anything deeper.
+    [ "$stage" = train ] && args+=(--time "${TRAIN_TIME:-48:00:00}")
         # Settings go as arguments after the script name, which sbatch forwards
         # verbatim. They must NOT go through --export: SLURM splits that on
         # commas, so a multi-word KINDS arrives as KINDS=ko plus stray names.

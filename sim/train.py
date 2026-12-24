@@ -214,10 +214,12 @@ def evaluate(model: RGCN, cascades: list[dict], pairs: list[tuple[int, int]],
 
 def train(model: RGCN, cascades: list[dict], tr: list[tuple[int, int]], te: list[tuple[int, int]],
           epochs: int, lr: float, batch: int, device: str, weight_changed: float,
-          seed: int) -> dict:
+          seed: int, checkpoint: str | Path | None = None,
+          meta: dict | None = None) -> dict:
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     rng = random.Random(seed)
-    hist = []
+    hist: list[dict] = []
+    ev: dict = {}
     for ep in range(1, epochs + 1):
         model.train()
         tot = n = 0
@@ -243,11 +245,28 @@ def train(model: RGCN, cascades: list[dict], tr: list[tuple[int, int]], te: list
         ev = evaluate(model, cascades, te, batch, device)
         hist.append({"epoch": ep, "loss": tot / max(n, 1), **{k: ev[k] for k in
                      ("accuracy", "wt_accuracy", "changed_recall", "changed_precision", "macro_f1")}})
+        # Checkpoint every epoch. The deep configurations run for many hours, and
+        # a walltime kill used to lose the whole run -- two tasks in the first
+        # batch died at epoch 30/30, with the result computed but never written.
+        # Writing as we go means a kill costs the train-set evaluation and
+        # nothing else. Written to a temporary name and renamed so a kill during
+        # the write cannot leave a half-parsed file behind.
+        if checkpoint:
+            tmp = Path(f"{checkpoint}.partial")
+            tmp.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(
+                {"history": hist, "test": ev, "train": None, "complete": False,
+                 "config": meta or {}}, indent=2))
+            tmp.replace(checkpoint)
         print(f"  epoch {ep:3d}  loss {tot / max(n, 1):.4f}  "
               f"acc {ev['accuracy']:.4f} (wt {ev['wt_accuracy']:.4f})  "
               f"changed recall {ev['changed_recall']:.4f}  prec {ev['changed_precision']:.4f}  "
               f"macroF1 {ev['macro_f1']:.4f}  {time.perf_counter() - t0:.1f}s", flush=True)
-    return {"history": hist, "test": evaluate(model, cascades, te, batch, device),
+    # `ev` is the last epoch's test evaluation. evaluate() is deterministic --
+    # model.eval(), no shuffling, a fixed RNG -- and the weights have not changed
+    # since, so recomputing it here would give exactly the same numbers for
+    # another full pass over the test set. Reuse it.
+    return {"history": hist, "test": ev, "complete": True,
             "train": evaluate(model, cascades, tr, batch, device)}
 
 
@@ -266,19 +285,29 @@ def summarise(folder: str) -> list[dict]:
                      "accuracy": t["accuracy"], "wt_accuracy": t["wt_accuracy"],
                      "changed_recall": t["changed_recall"],
                      "changed_precision": t["changed_precision"],
-                     "macro_f1": t["macro_f1"]})
+                     "macro_f1": t["macro_f1"],
+                     # Runs cancelled at the walltime are checkpointed each epoch,
+                     # so their numbers are real but come from fewer epochs than
+                     # asked for. Pooling them with finished runs unflagged would
+                     # understate the finished ones.
+                     "complete": r.get("complete", True),
+                     "epochs_done": len(r.get("history", []))})
     if not rows:
         raise SystemExit(f"no *.json under {folder}")
     key = collections.defaultdict(list)
     for r in rows:
         key[(r["split"], r["mode"], r["depth"])].append(r)
-    print(f"\n{len(rows)} runs from {folder}\n")
+    part = [r for r in rows if not r["complete"]]
+    print(f"\n{len(rows)} runs from {folder}"
+          + (f"  ({len(part)} incomplete, marked *)" if part else "") + "\n")
     print(f"  {'split':9s} {'mode':10s} {'depth':>5s} {'seeds':>5s} {'params':>9s} "
           f"{'accuracy':>9s} {'echo-wt':>9s} {'chg recall':>11s} {'chg prec':>9s} {'macroF1':>8s}")
     for (sp, mo, de), rs in sorted(key.items()):
+        # noqa: the marker is computed per group below
         def m(f):
             return float(np.mean([r[f] for r in rs]))
-        print(f"  {sp:9s} {mo:10s} {de:5d} {len(rs):5d} {rs[0]['params']:9,d} "
+        mark = "*" if any(not r["complete"] for r in rs) else " "
+        print(f"  {sp:9s} {mo:10s} {de:5d} {len(rs):4d}{mark} {rs[0]['params']:9,d} "
               f"{m('accuracy'):9.4f} {m('wt_accuracy'):9.4f} {m('changed_recall'):11.4f} "
               f"{m('changed_precision'):9.4f} {m('macro_f1'):8.4f}")
     return rows
@@ -322,11 +351,12 @@ def main(argv: list[str] | None = None) -> dict:
     print(f"{len(cascades)} cascades  train {len(tr):,} / test {len(te):,} pairs  "
           f"split={a.split}  mode={a.mode} depth={model.depth} "
           f"params={n_parameters(model):,}")
+    cfg = vars(a) | {"depth": model.depth, "params": n_parameters(model),
+                     "n_cascades": len(cascades),
+                     "n_train": len(tr), "n_test": len(te)}
     res = train(model, cascades, tr, te, a.epochs, a.lr, a.batch, a.device,
-                a.weight_changed, a.seed)
-    res["config"] = vars(a) | {"depth": model.depth, "params": n_parameters(model),
-                               "n_cascades": len(cascades),
-                               "n_train": len(tr), "n_test": len(te)}
+                a.weight_changed, a.seed, checkpoint=a.out, meta=cfg)
+    res["config"] = cfg
 
     t = res["test"]
     print(f"\nTEST  accuracy {t['accuracy']:.4f}   echo-wild-type {t['wt_accuracy']:.4f}")
